@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Local Media Player</title>
+    <link rel="stylesheet" href="./styles.css?v=lyrics-redownload-20260614" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="媒体目录">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" role="img">
+              <path d="M9 18V5l12-2v13" />
+              <circle cx="6" cy="18" r="3" />
+              <circle cx="18" cy="16" r="3" />
+            </svg>
+          </div>
+          <div>
+            <h1>本地播放器</h1>
+            <p id="librarySummary">等待选择目录</p>
+          </div>
+        </div>
+
+        <button class="primary-action" id="pickDirectoryButton" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2h6.5A2.5 2.5 0 0 1 21 9.5v7A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5z" />
+            <path d="M12 11v5" />
+            <path d="M9.5 13.5H14.5" />
+          </svg>
+          <span>选择目录</span>
+        </button>
+        <input
+          id="fallbackFileInput"
+          type="file"
+          multiple
+          webkitdirectory
+          directory
+          accept="audio/*,video/*,.aac,.aiff,.alac,.avi,.flac,.m4a,.m4v,.mkv,.mov,.mp3,.mp4,.mpeg,.mpg,.oga,.ogg,.ogv,.opus,.wav,.webm,.lrc,.txt"
+        />
+
+        <form class="server-library-form hidden" id="serverLibraryForm" autocomplete="off">
+          <label class="server-path-field">
+            <span>电脑目录</span>
+            <input id="serverPathInput" type="text" placeholder="/Users/you/Music" />
+          </label>
+          <button class="icon-button" id="addServerDirectoryButton" type="submit" title="加入服务器媒体库" aria-label="加入服务器媒体库">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 5v14" />
+              <path d="M5 12h14" />
+            </svg>
+          </button>
+        </form>
+
+        <section class="recent-section" aria-labelledby="recentTitle">
+          <div class="section-heading">
+            <h2 id="recentTitle">最近目录</h2>
+            <button class="icon-button" id="clearRecentButton" type="button" title="清空记录" aria-label="清空记录">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3 6h18" />
+                <path d="M8 6V4h8v2" />
+                <path d="M19 6l-1 14H6L5 6" />
+                <path d="M10 11v5" />
+                <path d="M14 11v5" />
+              </svg>
+            </button>
+          </div>
+          <div class="recent-list" id="recentList"></div>
+        </section>
+
+        <div class="status-line" id="permissionStatus">Chrome / Edge 支持目录读写缓存</div>
+        <div class="lan-address muted" id="lanAddress">局域网 IP：启动 server.py 后显示</div>
+      </aside>
+
+      <main class="main-stage">
+        <header class="toolbar">
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m21 21-4.3-4.3" />
+              <circle cx="11" cy="11" r="7" />
+            </svg>
+            <input id="searchInput" type="search" placeholder="搜索媒体" autocomplete="off" />
+          </div>
+
+          <div class="segmented" role="tablist" aria-label="媒体类型">
+            <button class="segment active" type="button" data-filter="all">全部</button>
+            <button class="segment" type="button" data-filter="audio">音乐</button>
+            <button class="segment" type="button" data-filter="video">视频</button>
+          </div>
+
+          <div class="segmented" role="radiogroup" aria-label="播放模式">
+            <button class="segment active" type="button" data-mode="sequence">顺序</button>
+            <button class="segment" type="button" data-mode="shuffle">Shuffle</button>
+            <button class="segment" type="button" data-mode="repeat-one">Re-play</button>
+          </div>
+        </header>
+
+        <section class="workspace">
+          <div class="library-panel" aria-label="媒体列表">
+            <div class="list-header">
+              <span>媒体</span>
+              <span id="visibleCount">0 项</span>
+            </div>
+            <div class="media-list" id="mediaList"></div>
+          </div>
+
+          <section class="player-panel" aria-label="播放区域">
+            <div class="now-playing">
+              <div class="media-frame" id="mediaFrame">
+                <video id="videoPlayer" playsinline></video>
+                <div class="audio-stage" id="audioStage">
+                  <div class="album-disc" aria-hidden="true">
+                    <svg viewBox="0 0 96 96">
+                      <circle cx="48" cy="48" r="40" />
+                      <circle cx="48" cy="48" r="9" />
+                      <path d="M48 8a40 40 0 0 1 32 16" />
+                    </svg>
+                  </div>
+                  <audio id="audioPlayer"></audio>
+                </div>
+                <div class="empty-player" id="emptyPlayer">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M4 6h16v12H4z" />
+                    <path d="m10 9 5 3-5 3z" />
+                  </svg>
+                  <span>请选择一个媒体文件</span>
+                </div>
+              </div>
+
+              <div class="playback-bar">
+                <div class="timeline">
+                  <span class="control-time" id="currentTimeLabel">0:00</span>
+                  <input
+                    class="range-input"
+                    id="seekSlider"
+                    type="range"
+                    min="0"
+                    max="0"
+                    step="0.1"
+                    value="0"
+                    aria-label="播放进度"
+                    disabled
+                  />
+                  <span class="control-time" id="durationTimeLabel">0:00</span>
+                </div>
+
+                <div class="transport-row">
+                  <button class="icon-button" id="previousButton" type="button" title="上一首" aria-label="上一首">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M19 20 9 12l10-8v16Z" />
+                      <path d="M5 19V5" />
+                    </svg>
+                  </button>
+                  <button class="icon-button primary-control" id="playPauseButton" type="button" title="播放" aria-label="播放">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="m8 5 11 7-11 7z" />
+                    </svg>
+                  </button>
+                  <button class="icon-button" id="nextButton" type="button" title="下一首" aria-label="下一首">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="m5 4 10 8-10 8V4Z" />
+                      <path d="M19 5v14" />
+                    </svg>
+                  </button>
+                  <button class="icon-button" id="muteButton" type="button" title="静音" aria-label="静音">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M11 5 6 9H3v6h3l5 4z" />
+                      <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+                      <path d="M18.5 5.5a9 9 0 0 1 0 13" />
+                    </svg>
+                  </button>
+                  <input
+                    class="range-input volume-slider"
+                    id="volumeSlider"
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    value="0.85"
+                    aria-label="音量"
+                  />
+                  <div class="track-meta">
+                    <strong id="trackTitle">未播放</strong>
+                    <span id="trackPath"></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <aside class="lyrics-panel" aria-label="歌词">
+              <div class="lyrics-heading">
+                <span>歌词</span>
+                <span id="lyricsStatus"></span>
+              </div>
+              <div class="lyrics-tools">
+                <label class="hint-field">
+                  <span>全局</span>
+                  <input id="globalLyricHint" type="text" placeholder="歌手名 / 专辑名" autocomplete="off" />
+                </label>
+                <label class="hint-field">
+                  <span>本曲</span>
+                  <input id="trackLyricHint" type="text" placeholder="别名 / 歌手" autocomplete="off" disabled />
+                </label>
+                <button
+                  class="lyric-action-button"
+                  id="reloadLyricsButton"
+                  type="button"
+                  title="按当前提示词重新下载并替换歌词"
+                  aria-label="按当前提示词重新下载并替换歌词"
+                  disabled
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M20 11a8.1 8.1 0 0 0-15.5-2" />
+                    <path d="M4 4v5h5" />
+                    <path d="M4 13a8.1 8.1 0 0 0 15.5 2" />
+                    <path d="M20 20v-5h-5" />
+                  </svg>
+                  <span>重新下载</span>
+                </button>
+              </div>
+              <div class="lyrics-view" id="lyricsView">
+                <p class="muted-line">暂无歌词</p>
+              </div>
+            </aside>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <script src="./app.js?v=lyrics-redownload-20260614"></script>
+  </body>
+</html>
