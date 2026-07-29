@@ -6,8 +6,12 @@
 
 ```bash
 cd /Users/ccxyf/projects/player
-python3 server.py
+/usr/bin/python3 server.py
 ```
+
+请固定使用 macOS 系统 Python `/usr/bin/python3` 启动。若当前终端激活了 Conda，直接运行
+`python3 server.py` 可能会改用 Conda 的 Python，导致已经安装在系统 Python 用户目录中的
+`edge-tts` 被误判为“未安装”。
 
 然后打开：
 
@@ -26,7 +30,7 @@ http://192.168.1.23:4173
 如果端口被占用，可以换一个端口：
 
 ```bash
-PORT=5173 python3 server.py
+PORT=5173 /usr/bin/python3 server.py
 ```
 
 对应打开 `http://localhost:5173`。
@@ -76,7 +80,7 @@ PORT=5173 python3 server.py
 默认的 Edge TTS 声音更自然，但合成时需要联网。本机已使用以下方式安装：
 
 ```bash
-python3 -m pip install --user edge-tts
+/usr/bin/python3 -m pip install --user edge-tts
 ```
 
 播放器会自动识别 Python 用户目录中的 `edge-tts`，无需额外修改 `PATH`，并显示晓晓、云希、云健等中文声音。断网时可在界面切回“macOS 离线语音”。
