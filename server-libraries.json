@@ -1,12 +1,12 @@
 {
   "directories": [
     {
-      "id": "fd863c939a694cd0af89847d23ba717e",
-      "name": "tracks",
-      "path": "/Users/ccxyf/projects/crawl/output/bilibili/BV1Fd4y1h7iA/tracks",
+      "id": "55800c2ef2854b8fbb98e61173ddec7b",
+      "name": "媒体目录",
+      "path": "/Users/ccxyf/projects/crawl/musics",
       "shared": true,
       "mediaCount": 213,
-      "lastOpened": 1781443014309
+      "lastOpened": 1785211544902
     }
   ]
 }

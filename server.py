@@ -7,13 +7,18 @@ computer folders with phones on the same network.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import importlib.util
 import json
 import mimetypes
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from http import HTTPStatus
@@ -21,15 +26,60 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 
 ROOT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT_DIR / "server-libraries.json"
+AUDIOBOOK_CONFIG_PATH = ROOT_DIR / "audiobook-libraries.json"
+AUDIOBOOK_CACHE_DIR = ROOT_DIR / ".audiobook-cache"
 MAX_JSON_BYTES = 1024 * 1024
 MAX_LYRICS_BYTES = 1024 * 1024
+MAX_TTS_TEXT_BYTES = 2 * 1024 * 1024
 RESOLVE_SAMPLE_LIMIT = 24
 RESOLVE_CANDIDATE_LIMIT = 200
 LAN_CACHE_TTL_SECONDS = 30
+LYRICS_PROVIDER_TIMEOUT_SECONDS = 8
+LYRICS_PROVIDER_SEARCH_LIMIT = 10
+LYRICS_PROVIDER_SONG_LIMIT = 8
+LYRICS_PROVIDER_CANDIDATE_LIMIT = 18
+NETEASE_SEARCH_URL = "https://music.163.com/api/search/get/web"
+NETEASE_LYRIC_URL = "https://music.163.com/api/song/lyric"
+NETEASE_HEADERS = {
+    "Accept": "application/json,text/plain,*/*",
+    "Referer": "https://music.163.com/",
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    ),
+}
+KUGOU_SEARCH_URL = "http://mobilecdn.kugou.com/api/v3/search/song"
+KUGOU_LYRIC_SEARCH_URL = "http://lyrics.kugou.com/search"
+KUGOU_LYRIC_DOWNLOAD_URL = "http://lyrics.kugou.com/download"
+KUGOU_HEADERS = {
+    "Accept": "application/json,text/plain,*/*",
+    "Referer": "https://www.kugou.com/",
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    ),
+}
+CJK_VARIANT_PAIRS = (
+    ("张", "張"), ("国", "國"), ("荣", "榮"), ("风", "風"),
+    ("爱", "愛"), ("会", "會"), ("为", "為"), ("乐", "樂"),
+    ("后", "後"), ("过", "過"), ("还", "還"), ("这", "這"),
+    ("里", "裡"), ("梦", "夢"), ("时", "時"), ("间", "間"),
+    ("点", "點"), ("无", "無"), ("飞", "飛"), ("听", "聽"),
+    ("说", "說"), ("刘", "劉"), ("陈", "陳"), ("邓", "鄧"),
+    ("赵", "趙"), ("吴", "吳"), ("黄", "黃"), ("杨", "楊"),
+    ("萧", "蕭"), ("罗", "羅"), ("谭", "譚"), ("郑", "鄭"),
+    ("叶", "葉"), ("许", "許"), ("关", "關"), ("孙", "孫"),
+    ("马", "馬"), ("龙", "龍"), ("华", "華"), ("杰", "傑"),
+    ("伦", "倫"), ("凤", "鳳"), ("兰", "蘭"),
+)
+SIMPLIFIED_TO_TRADITIONAL = dict(CJK_VARIANT_PAIRS)
+TRADITIONAL_TO_SIMPLIFIED = {traditional: simplified for simplified, traditional in CJK_VARIANT_PAIRS}
 
 AUDIO_EXTENSIONS = {
     "aac",
@@ -56,6 +106,7 @@ VIDEO_EXTENSIONS = {
     "webm",
 }
 LYRIC_EXTENSIONS = ("lrc", "txt")
+AUDIOBOOK_EXTENSIONS = {".md", ".markdown", ".txt"}
 SKIPPED_DIRECTORIES = {
     ".git",
     ".hg",
@@ -108,6 +159,27 @@ def save_config(data: dict) -> None:
         json.dump(data, file, ensure_ascii=False, indent=2)
         file.write("\n")
     tmp_path.replace(CONFIG_PATH)
+
+
+def load_audiobook_config() -> dict:
+    if not AUDIOBOOK_CONFIG_PATH.exists():
+        return {"books": []}
+    try:
+        with AUDIOBOOK_CONFIG_PATH.open("r", encoding="utf-8") as file:
+            data = json.load(file)
+    except (OSError, json.JSONDecodeError):
+        return {"books": []}
+    if not isinstance(data, dict) or not isinstance(data.get("books"), list):
+        return {"books": []}
+    return data
+
+
+def save_audiobook_config(data: dict) -> None:
+    tmp_path = AUDIOBOOK_CONFIG_PATH.with_suffix(".tmp")
+    with tmp_path.open("w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False, indent=2)
+        file.write("\n")
+    tmp_path.replace(AUDIOBOOK_CONFIG_PATH)
 
 
 def is_relative_to(path: Path, parent: Path) -> bool:
@@ -600,6 +672,843 @@ def find_lyrics_path(media_path: Path) -> Path | None:
     return None
 
 
+def chinese_number(value: str) -> int:
+    digits = {"零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    if value.isdigit():
+        return int(value)
+    if value == "十":
+        return 10
+    if "十" in value:
+        left, right = value.split("十", 1)
+        return (digits.get(left, 1) * 10) + digits.get(right, 0)
+    result = 0
+    for character in value:
+        result = (result * 10) + digits.get(character, 0)
+    return result
+
+
+def audiobook_variant_key(path: Path) -> tuple[str, int]:
+    stem = path.stem
+    suffixes = (
+        ("-第一修订稿", 2),
+        ("-修订稿", 2),
+        ("-初稿", 1),
+    )
+    for suffix, priority in suffixes:
+        if stem.endswith(suffix):
+            return stem[: -len(suffix)], priority
+    return stem, 3
+
+
+def audiobook_sort_key(path: Path, root: Path) -> tuple:
+    relative = path.relative_to(root)
+    part_text = relative.parts[0] if len(relative.parts) > 1 else ""
+    part_match = re.search(r"第([零一二三四五六七八九十\d]+)部", part_text)
+    chapter_match = re.search(r"第(\d+)章", path.stem)
+    return (
+        chinese_number(part_match.group(1)) if part_match else 999,
+        int(chapter_match.group(1)) if chapter_match else 9999,
+        relative.as_posix().casefold(),
+    )
+
+
+def read_audiobook_source(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").lstrip("\ufeff")
+    except UnicodeDecodeError:
+        return path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
+
+
+def audiobook_chapter_title(path: Path, text: str) -> str:
+    for line in text.splitlines()[:20]:
+        match = re.match(r"^\s*#{1,3}\s+(.+?)\s*$", line)
+        if match:
+            return re.sub(r"[*_`]", "", match.group(1)).strip()
+    key, _priority = audiobook_variant_key(path)
+    return re.sub(r"^(第\d+章)[-_\s]*", r"\1 ", key).strip()
+
+
+def markdown_text_paragraphs(text: str) -> list[str]:
+    text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    text = re.sub(r"!\[([^\]]*)]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\[([^\]]+)]\([^)]*\)", r"\1", text)
+    text = re.sub(r"^\s{0,3}#{1,6}\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^\s{0,3}>\s?", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^\s*[-*+]\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^\s*\d+[.)]\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"[*_`~]", "", text)
+    text = re.sub(r"^\s*[-=_]{3,}\s*$", "", text, flags=re.MULTILINE)
+    paragraphs = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
+    return [paragraph for paragraph in paragraphs if paragraph]
+
+
+def clean_markdown_for_display(text: str) -> str:
+    return "\n".join(markdown_text_paragraphs(text)).strip()
+
+
+def clean_markdown_for_tts(text: str) -> str:
+    spoken_paragraphs = []
+    for paragraph in markdown_text_paragraphs(text):
+        if not re.search(r"[。！？!?；;：:…][”’）》】]*$", paragraph):
+            paragraph += "。"
+        spoken_paragraphs.append(paragraph)
+    return "\n\n".join(spoken_paragraphs).strip()
+
+
+def scan_audiobook_chapters(root: Path) -> list[dict]:
+    chosen: dict[tuple[str, str], tuple[int, Path]] = {}
+    for current, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            name for name in dirnames if name not in SKIPPED_DIRECTORIES and not name.startswith(".")
+        ]
+        current_path = Path(current)
+        for filename in filenames:
+            path = current_path / filename
+            if path.suffix.lower() not in AUDIOBOOK_EXTENSIONS or filename.startswith("."):
+                continue
+            canonical_name, priority = audiobook_variant_key(path)
+            folder = path.parent.relative_to(root).as_posix()
+            key = (folder.casefold(), canonical_name.casefold())
+            previous = chosen.get(key)
+            if previous is None or priority > previous[0]:
+                chosen[key] = (priority, path)
+
+    chapters: list[dict] = []
+    for _priority, path in chosen.values():
+        try:
+            resolved = path.resolve()
+            stat = resolved.stat()
+            text = read_audiobook_source(resolved)
+        except OSError:
+            continue
+        relative = resolved.relative_to(root).as_posix()
+        display_text = clean_markdown_for_display(text)
+        clean_text = clean_markdown_for_tts(text)
+        chapter_id = hashlib.sha1(relative.encode("utf-8")).hexdigest()[:16]
+        content_hash = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()[:16]
+        folder = resolved.parent.relative_to(root).as_posix()
+        chapters.append(
+            {
+                "id": chapter_id,
+                "title": audiobook_chapter_title(resolved, text),
+                "part": "" if folder == "." else folder,
+                "path": relative,
+                "characterCount": len(display_text),
+                "lastModified": int(stat.st_mtime * 1000),
+                "contentHash": content_hash,
+                "_sourcePath": resolved,
+                "_text": display_text,
+                "_ttsText": clean_text,
+            }
+        )
+    chapters.sort(key=lambda chapter: audiobook_sort_key(chapter["_sourcePath"], root))
+    return chapters
+
+
+def normalize_audiobook_record(record: dict) -> dict:
+    record.setdefault("id", uuid.uuid4().hex)
+    record.setdefault("title", Path(str(record.get("path") or "")).name or "有声书")
+    record.setdefault("shared", True)
+    record.setdefault("lastOpened", now_ms())
+    return record
+
+
+def safe_audiobook_root(record: dict) -> Path | None:
+    raw_path = str(record.get("path") or "")
+    if not raw_path:
+        return None
+    try:
+        path = Path(raw_path).expanduser().resolve()
+    except OSError:
+        return None
+    return path if path.is_dir() else None
+
+
+def public_audiobook_record(record: dict, can_manage: bool) -> dict:
+    root = safe_audiobook_root(record)
+    chapter_count = len(scan_audiobook_chapters(root)) if root else 0
+    item = {
+        "id": record["id"],
+        "title": record.get("title") or "有声书",
+        "chapterCount": chapter_count,
+        "shared": bool(record.get("shared", True)),
+        "lastOpened": int(record.get("lastOpened") or 0),
+        "canManage": can_manage,
+    }
+    if can_manage:
+        item["path"] = record.get("path", "")
+    return item
+
+
+def upsert_audiobook_record(records: list[dict], raw_path: str, title: str = "", shared: bool = True) -> dict:
+    root = Path(raw_path).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError("小说目录不存在或不可读取")
+    if not scan_audiobook_chapters(root):
+        raise ValueError("目录中没有可导入的 Markdown 或文本章节")
+    existing = next(
+        (
+            record
+            for record in records
+            if Path(str(record.get("path") or "")).expanduser().resolve() == root
+        ),
+        None,
+    )
+    record = existing or {"id": uuid.uuid4().hex}
+    record.update(
+        {
+            "title": clean_filename(title or root.name or "有声书"),
+            "path": root.as_posix(),
+            "shared": bool(shared),
+            "lastOpened": now_ms(),
+        }
+    )
+    if existing is None:
+        records.append(record)
+    return record
+
+
+def public_chapter(chapter: dict) -> dict:
+    return {key: value for key, value in chapter.items() if not key.startswith("_")}
+
+
+def edge_tts_command() -> list[str] | None:
+    executable = shutil.which("edge-tts")
+    if executable:
+        return [executable]
+    if importlib.util.find_spec("edge_tts") is not None:
+        return [sys.executable, "-m", "edge_tts"]
+    return None
+
+
+def tts_capabilities() -> dict:
+    engines: list[dict] = []
+    default_engine = ""
+    default_voice = ""
+    if sys.platform == "darwin" and shutil.which("say"):
+        voices: list[dict] = []
+        try:
+            completed = subprocess.run(
+                ["say", "-v", "?"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            for line in completed.stdout.splitlines():
+                match = re.match(r"^(\S+)\s+(zh_(?:CN|TW|HK))\s+#\s*(.*)$", line.strip())
+                if match:
+                    voices.append(
+                        {
+                            "id": match.group(1),
+                            "name": f"{match.group(1)} ({match.group(2).replace('_', '-')})",
+                            "locale": match.group(2).replace("_", "-"),
+                        }
+                    )
+        except (OSError, subprocess.TimeoutExpired):
+            voices = []
+        if not voices:
+            voices = [{"id": "Tingting", "name": "Tingting (zh-CN)", "locale": "zh-CN"}]
+        default_voice = next((voice["id"] for voice in voices if voice["id"] == "Tingting"), voices[0]["id"])
+        default_engine = "macos"
+        engines.append({"id": "macos", "name": "macOS 离线语音", "available": True, "voices": voices})
+
+    edge_available = edge_tts_command() is not None
+    engines.append(
+        {
+            "id": "edge",
+            "name": "Edge TTS",
+            "available": edge_available,
+            "requiresNetwork": True,
+            "voices": [
+                {"id": "zh-CN-XiaoxiaoNeural", "name": "晓晓（女声）", "locale": "zh-CN"},
+                {"id": "zh-CN-YunxiNeural", "name": "云希（男声）", "locale": "zh-CN"},
+                {"id": "zh-CN-YunjianNeural", "name": "云健（男声）", "locale": "zh-CN"},
+            ],
+        }
+    )
+    if edge_available:
+        default_engine = "edge"
+        default_voice = "zh-CN-XiaoxiaoNeural"
+    return {
+        "engines": engines,
+        "defaultEngine": default_engine,
+        "defaultVoice": default_voice,
+        "defaultRate": 0.9 if edge_available else 1.0,
+    }
+
+
+def audiobook_cache_path(book_id: str, chapter: dict, engine: str, voice: str, rate: float) -> Path:
+    cache_key = hashlib.sha256(
+        f"{chapter['contentHash']}|{engine}|{voice}|{rate:.2f}".encode("utf-8")
+    ).hexdigest()[:20]
+    if engine == "edge":
+        extension = ".mp3"
+    else:
+        extension = ".m4a" if shutil.which("ffmpeg") else ".wav"
+    return AUDIOBOOK_CACHE_DIR / book_id / f"{chapter['id']}-{cache_key}{extension}"
+
+
+def synthesize_audiobook_chapter(
+    book_id: str,
+    chapter: dict,
+    engine: str,
+    voice: str,
+    rate: float,
+    force: bool = False,
+) -> Path:
+    capabilities = tts_capabilities()
+    engine_info = next((item for item in capabilities["engines"] if item["id"] == engine), None)
+    if not engine_info or not engine_info.get("available"):
+        if engine == "edge":
+            raise ValueError("edge-tts 尚未安装；可先使用 macOS 离线语音")
+        raise ValueError("所选 TTS 引擎不可用")
+    valid_voices = {item["id"] for item in engine_info.get("voices", [])}
+    if voice not in valid_voices:
+        raise ValueError("所选语音不可用")
+
+    target = audiobook_cache_path(book_id, chapter, engine, voice, rate)
+    if target.is_file() and target.stat().st_size > 0 and not force:
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = chapter["_ttsText"]
+    if len(text.encode("utf-8")) > MAX_TTS_TEXT_BYTES:
+        raise ValueError("章节文本过长，暂时无法合成")
+
+    with tempfile.TemporaryDirectory(prefix="player-tts-", dir="/private/tmp") as temp_dir:
+        temp_root = Path(temp_dir)
+        text_path = temp_root / "chapter.txt"
+        text_path.write_text(text, encoding="utf-8")
+        temporary_target = temp_root / target.name
+        if engine == "edge":
+            rate_percent = round((rate - 1) * 100)
+            command = edge_tts_command()
+            if command is None:
+                raise ValueError("edge-tts 尚未安装")
+            completed = subprocess.run(
+                command + [
+                    "--file",
+                    text_path.as_posix(),
+                    "--voice",
+                    voice,
+                    f"--rate={rate_percent:+d}%",
+                    "--write-media",
+                    temporary_target.as_posix(),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=900,
+                check=False,
+            )
+        else:
+            if shutil.which("ffmpeg"):
+                aiff_path = temp_root / "chapter.aiff"
+                say_result = subprocess.run(
+                    [
+                        "say",
+                        "-v",
+                        voice,
+                        "-r",
+                        str(round(180 * rate)),
+                        "-f",
+                        text_path.as_posix(),
+                        "-o",
+                        aiff_path.as_posix(),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=900,
+                    check=False,
+                )
+                if say_result.returncode != 0:
+                    raise RuntimeError(say_result.stderr.strip() or "macOS 语音合成失败")
+                completed = subprocess.run(
+                    [
+                        shutil.which("ffmpeg") or "ffmpeg",
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        aiff_path.as_posix(),
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "96k",
+                        temporary_target.as_posix(),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                    check=False,
+                )
+            else:
+                completed = subprocess.run(
+                    [
+                        "say",
+                        "-v",
+                        voice,
+                        "-r",
+                        str(round(180 * rate)),
+                        "-f",
+                        text_path.as_posix(),
+                        "-o",
+                        temporary_target.as_posix(),
+                        "--file-format=WAVE",
+                        "--data-format=LEI16@22050",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=900,
+                    check=False,
+                )
+        if completed.returncode != 0 or not temporary_target.is_file():
+            raise RuntimeError(completed.stderr.strip() or "语音合成失败")
+        temporary_target.replace(target)
+    return target
+
+
+def readable_tts_error(error: RuntimeError) -> str:
+    message = re.sub(r"\s+", " ", str(error or "")).strip()
+    lowered = message.casefold()
+    if "argument --rate" in lowered:
+        return "Edge TTS 语速参数无效"
+    if any(
+        marker in lowered
+        for marker in (
+            "cannot connect",
+            "clientconnect",
+            "clientconnector",
+            "getaddrinfo",
+            "timed out",
+            "timeout",
+        )
+    ):
+        return "无法连接 Edge TTS，请检查网络后重试，或切换到 macOS 离线语音"
+    if "no audio was received" in lowered:
+        return "Edge TTS 没有返回音频，请稍后重试"
+    if message:
+        return f"语音合成失败：{message[:180]}"
+    return "语音合成失败，请稍后重试"
+
+
+def normalize_lyric_text(value: object) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip())
+
+
+def convert_cjk_text(value: str, mapping: dict[str, str]) -> str:
+    return "".join(mapping.get(character, character) for character in value)
+
+
+def unique_lyric_texts(values: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        text = normalize_lyric_text(value)
+        key = convert_cjk_text(text, TRADITIONAL_TO_SIMPLIFIED).casefold()
+        if not text or not key or key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+    return result
+
+
+def lyric_text_variants(value: object, simplified_first: bool = True) -> list[str]:
+    text = normalize_lyric_text(value)
+    if not text:
+        return []
+    simplified = convert_cjk_text(text, TRADITIONAL_TO_SIMPLIFIED)
+    traditional = convert_cjk_text(text, SIMPLIFIED_TO_TRADITIONAL)
+    values = [simplified, text, traditional] if simplified_first else [traditional, text, simplified]
+    return unique_lyric_texts(values)
+
+
+def normalize_lyric_hints(raw_hints: object) -> list[str]:
+    if not isinstance(raw_hints, list):
+        return []
+    return unique_lyric_texts([str(value or "") for value in raw_hints])
+
+
+def build_mainland_lyric_queries(payload: dict) -> list[str]:
+    title = normalize_lyric_text(payload.get("title"))
+    artist = normalize_lyric_text(payload.get("artist"))
+    hints = normalize_lyric_hints(payload.get("hints"))
+    raw_queries = payload.get("queries") if isinstance(payload.get("queries"), list) else []
+    queries: list[str] = []
+
+    def add(value: object) -> None:
+        for variant in lyric_text_variants(value, simplified_first=True):
+            queries.append(variant)
+
+    if artist and title:
+        add(f"{artist} {title}")
+
+    for hint in hints:
+        if title and convert_cjk_text(hint, TRADITIONAL_TO_SIMPLIFIED) != convert_cjk_text(
+            title,
+            TRADITIONAL_TO_SIMPLIFIED,
+        ):
+            add(f"{hint} {title}")
+
+    for query in raw_queries:
+        add(query)
+
+    if title:
+        add(title)
+
+    return unique_lyric_texts(queries)[:LYRICS_PROVIDER_SEARCH_LIMIT]
+
+
+def request_json(url: str, params: dict, headers: dict[str, str] | None = None) -> dict | None:
+    request_url = f"{url}?{urlencode(params)}"
+    request = Request(request_url, headers=headers or NETEASE_HEADERS)
+    try:
+        with urlopen(request, timeout=LYRICS_PROVIDER_TIMEOUT_SECONDS) as response:
+            data = response.read(MAX_JSON_BYTES)
+    except OSError:
+        return None
+
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+    return payload if isinstance(payload, dict) else None
+
+
+def search_netease_songs(query: str) -> list[dict]:
+    payload = request_json(
+        NETEASE_SEARCH_URL,
+        {
+            "s": query,
+            "type": 1,
+            "limit": LYRICS_PROVIDER_SEARCH_LIMIT,
+            "offset": 0,
+        },
+        NETEASE_HEADERS,
+    )
+    if not payload or payload.get("code") not in {None, 200}:
+        return []
+    songs = payload.get("result", {}).get("songs", [])
+    return songs if isinstance(songs, list) else []
+
+
+def fetch_netease_lyrics(song_id: object) -> str:
+    if not song_id:
+        return ""
+    payload = request_json(
+        NETEASE_LYRIC_URL,
+        {
+            "id": song_id,
+            "lv": 1,
+            "kv": 1,
+            "tv": -1,
+        },
+        NETEASE_HEADERS,
+    )
+    if not payload or payload.get("code") not in {None, 200}:
+        return ""
+    lrc = payload.get("lrc", {})
+    lyric = lrc.get("lyric", "") if isinstance(lrc, dict) else ""
+    return str(lyric or "").strip()
+
+
+def netease_artist_names(song: dict) -> list[str]:
+    for key in ("artists", "ar"):
+        artists = song.get(key)
+        if isinstance(artists, list):
+            names = [
+                normalize_lyric_text(artist.get("name"))
+                for artist in artists
+                if isinstance(artist, dict) and normalize_lyric_text(artist.get("name"))
+            ]
+            if names:
+                return names
+    artist = song.get("artist")
+    if isinstance(artist, dict):
+        name = normalize_lyric_text(artist.get("name"))
+        if name:
+            return [name]
+    return []
+
+
+def netease_album_name(song: dict) -> str:
+    for key in ("album", "al"):
+        album = song.get(key)
+        if isinstance(album, dict):
+            name = normalize_lyric_text(album.get("name"))
+            if name:
+                return name
+    return ""
+
+
+def netease_duration_seconds(song: dict) -> float | None:
+    duration = song.get("duration", song.get("dt"))
+    try:
+        value = float(duration)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return round(value / 1000, 3) if value > 1000 else round(value, 3)
+
+
+def build_netease_candidate(song: dict, lyrics: str) -> dict | None:
+    song_id = song.get("id")
+    title = normalize_lyric_text(song.get("name"))
+    if not song_id or not title or not lyrics:
+        return None
+
+    has_timestamps = bool(re.search(r"\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?]", lyrics))
+    candidate = {
+        "id": f"netease:{song_id}",
+        "provider": "netease",
+        "sourceName": "网易云音乐",
+        "trackName": title,
+        "name": title,
+        "artistName": " / ".join(netease_artist_names(song)),
+        "albumName": netease_album_name(song),
+        "duration": netease_duration_seconds(song),
+        "plainLyrics": "" if has_timestamps else lyrics,
+        "syncedLyrics": lyrics if has_timestamps else "",
+        "instrumental": False,
+        "script": "zh-Hans",
+        "sourcePriority": 6,
+    }
+    return candidate
+
+
+def search_kugou_songs(query: str) -> list[dict]:
+    payload = request_json(
+        KUGOU_SEARCH_URL,
+        {
+            "format": "json",
+            "keyword": query,
+            "page": 1,
+            "pagesize": LYRICS_PROVIDER_SEARCH_LIMIT,
+            "showtype": 1,
+        },
+        KUGOU_HEADERS,
+    )
+    if not payload or payload.get("status") not in {1, "1"}:
+        return []
+    data = payload.get("data", {})
+    songs = data.get("info", []) if isinstance(data, dict) else []
+    return songs if isinstance(songs, list) else []
+
+
+def kugou_song_hash(song: dict) -> str:
+    for key in ("hash", "HASH", "file_hash"):
+        value = normalize_lyric_text(song.get(key))
+        if value:
+            return value
+    return ""
+
+
+def kugou_song_title(song: dict) -> str:
+    for key in ("songname", "song_name", "filename"):
+        value = normalize_lyric_text(song.get(key))
+        if value:
+            return value
+    return ""
+
+
+def kugou_artist_name(song: dict) -> str:
+    for key in ("singername", "singer_name", "singer"):
+        value = normalize_lyric_text(song.get(key))
+        if value:
+            return value
+    return ""
+
+
+def kugou_album_name(song: dict) -> str:
+    for key in ("album_name", "albumname", "album"):
+        value = normalize_lyric_text(song.get(key))
+        if value:
+            return value
+    return ""
+
+
+def kugou_duration_seconds(value: object) -> float | None:
+    try:
+        duration = float(value)
+    except (TypeError, ValueError):
+        return None
+    if duration <= 0:
+        return None
+    return round(duration / 1000, 3) if duration > 1000 else round(duration, 3)
+
+
+def search_kugou_lyric_candidates(song: dict) -> list[dict]:
+    song_hash = kugou_song_hash(song)
+    title = kugou_song_title(song)
+    artist = kugou_artist_name(song)
+    duration = kugou_duration_seconds(song.get("duration"))
+    if not song_hash and not title:
+        return []
+
+    keyword = f"{artist} - {title}" if artist and title else title or artist
+    payload = request_json(
+        KUGOU_LYRIC_SEARCH_URL,
+        {
+            "ver": 1,
+            "man": "yes",
+            "client": "pc",
+            "keyword": keyword,
+            "duration": int((duration or 0) * 1000),
+            "hash": song_hash,
+        },
+        KUGOU_HEADERS,
+    )
+    if not payload or payload.get("status") not in {200, "200"}:
+        return []
+    candidates = payload.get("candidates", [])
+    return candidates if isinstance(candidates, list) else []
+
+
+def fetch_kugou_lyrics(candidate: dict) -> str:
+    lyric_id = candidate.get("download_id") or candidate.get("id")
+    access_key = normalize_lyric_text(candidate.get("accesskey"))
+    if not lyric_id or not access_key:
+        return ""
+
+    payload = request_json(
+        KUGOU_LYRIC_DOWNLOAD_URL,
+        {
+            "ver": 1,
+            "client": "pc",
+            "id": lyric_id,
+            "accesskey": access_key,
+            "fmt": "lrc",
+            "charset": "utf8",
+        },
+        KUGOU_HEADERS,
+    )
+    if not payload or payload.get("status") not in {200, "200"}:
+        return ""
+
+    content = normalize_lyric_text(payload.get("content"))
+    if not content:
+        return ""
+    try:
+        return base64.b64decode(content).decode("utf-8", errors="replace").strip()
+    except (ValueError, OSError):
+        return content.strip()
+
+
+def build_kugou_candidate(song: dict, lyric_candidate: dict, lyrics: str) -> dict | None:
+    song_hash = kugou_song_hash(song)
+    lyric_id = normalize_lyric_text(lyric_candidate.get("download_id") or lyric_candidate.get("id"))
+    title = normalize_lyric_text(lyric_candidate.get("song")) or kugou_song_title(song)
+    artist = normalize_lyric_text(lyric_candidate.get("singer")) or kugou_artist_name(song)
+    if not (song_hash or lyric_id) or not title or not lyrics:
+        return None
+
+    duration = kugou_duration_seconds(lyric_candidate.get("duration"))
+    if duration is None:
+        duration = kugou_duration_seconds(song.get("duration"))
+    has_timestamps = bool(re.search(r"\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?]", lyrics))
+    return {
+        "id": f"kugou:{song_hash or 'song'}:{lyric_id or 'lyric'}",
+        "provider": "kugou",
+        "sourceName": "酷狗音乐",
+        "trackName": title,
+        "name": title,
+        "artistName": artist,
+        "albumName": kugou_album_name(song),
+        "duration": duration,
+        "plainLyrics": "" if has_timestamps else lyrics,
+        "syncedLyrics": lyrics if has_timestamps else "",
+        "instrumental": False,
+        "script": "zh-Hans",
+        "sourcePriority": 7,
+    }
+
+
+def collect_netease_lyric_candidates(queries: list[str]) -> list[dict]:
+    songs: list[dict] = []
+    seen_song_ids: set[str] = set()
+
+    for query in queries:
+        for song in search_netease_songs(query):
+            song_id = str(song.get("id") or "")
+            if not song_id or song_id in seen_song_ids:
+                continue
+            seen_song_ids.add(song_id)
+            songs.append(song)
+            if len(songs) >= LYRICS_PROVIDER_SONG_LIMIT:
+                break
+        if len(songs) >= LYRICS_PROVIDER_SONG_LIMIT:
+            break
+
+    candidates: list[dict] = []
+    for song in songs:
+        lyrics = fetch_netease_lyrics(song.get("id"))
+        candidate = build_netease_candidate(song, lyrics)
+        if candidate is not None:
+            candidates.append(candidate)
+    return candidates
+
+
+def collect_kugou_lyric_candidates(queries: list[str]) -> list[dict]:
+    songs: list[dict] = []
+    seen_song_ids: set[str] = set()
+
+    for query in queries:
+        for song in search_kugou_songs(query):
+            song_id = kugou_song_hash(song) or f"{kugou_artist_name(song)}-{kugou_song_title(song)}"
+            if not song_id or song_id in seen_song_ids:
+                continue
+            seen_song_ids.add(song_id)
+            songs.append(song)
+            if len(songs) >= LYRICS_PROVIDER_SONG_LIMIT:
+                break
+        if len(songs) >= LYRICS_PROVIDER_SONG_LIMIT:
+            break
+
+    candidates: list[dict] = []
+    seen_lyric_ids: set[str] = set()
+    for song in songs:
+        for lyric_candidate in search_kugou_lyric_candidates(song)[:3]:
+            lyric_id = normalize_lyric_text(
+                lyric_candidate.get("download_id") or lyric_candidate.get("id")
+            )
+            if not lyric_id or lyric_id in seen_lyric_ids:
+                continue
+            seen_lyric_ids.add(lyric_id)
+            lyrics = fetch_kugou_lyrics(lyric_candidate)
+            candidate = build_kugou_candidate(song, lyric_candidate, lyrics)
+            if candidate is not None:
+                candidates.append(candidate)
+                break
+        if len(candidates) >= LYRICS_PROVIDER_SONG_LIMIT:
+            break
+    return candidates
+
+
+def unique_lyric_candidates(candidates: list[dict]) -> list[dict]:
+    result: list[dict] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = normalize_lyric_text(
+            candidate.get("id")
+            or f"{candidate.get('provider', '')}-{candidate.get('artistName', '')}-{candidate.get('trackName', '')}"
+        )
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        result.append(candidate)
+    return result
+
+
+def search_mainland_lyrics(payload: dict) -> list[dict]:
+    queries = build_mainland_lyric_queries(payload)
+    candidates = [
+        *collect_netease_lyric_candidates(queries),
+        *collect_kugou_lyric_candidates(queries),
+    ]
+    return unique_lyric_candidates(candidates)[:LYRICS_PROVIDER_CANDIDATE_LIMIT]
+
+
 class MediaRequestHandler(SimpleHTTPRequestHandler):
     server_version = "LocalMediaPlayer/1.0"
 
@@ -674,6 +1583,48 @@ class MediaRequestHandler(SimpleHTTPRequestHandler):
             if path == "/api/server-directories/resolve":
                 self.handle_directory_resolve(method)
                 return
+
+            if path == "/api/lyrics/search":
+                self.handle_lyrics_search(method)
+                return
+
+            if path == "/api/tts/capabilities":
+                if method != "GET":
+                    self.send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "方法不支持"})
+                else:
+                    self.send_json(HTTPStatus.OK, tts_capabilities())
+                return
+
+            if path == "/api/audiobooks":
+                self.handle_audiobooks_collection(method)
+                return
+
+            if len(parts) >= 3 and parts[:2] == ["api", "audiobooks"]:
+                book_id = parts[2]
+                if len(parts) == 3:
+                    self.handle_audiobook_item(method, book_id)
+                    return
+                if len(parts) == 4 and parts[3] == "chapters":
+                    self.handle_audiobook_chapters(method, book_id)
+                    return
+                if len(parts) >= 5 and parts[3] == "chapters":
+                    chapter_id = parts[4]
+                    action = parts[5] if len(parts) >= 6 else ""
+                    if not action:
+                        self.handle_audiobook_chapter(method, book_id, chapter_id)
+                        return
+                    if action == "synthesize":
+                        self.handle_audiobook_synthesis(method, book_id, chapter_id)
+                        return
+                    if action == "audio" and method in {"GET", "HEAD"}:
+                        filename = query.get("file", [""])[0]
+                        self.handle_audiobook_audio(
+                            book_id,
+                            chapter_id,
+                            filename,
+                            head_only=method == "HEAD",
+                        )
+                        return
 
             if len(parts) >= 3 and parts[:2] == ["api", "server-directories"]:
                 record_id = parts[2]
@@ -925,6 +1876,221 @@ class MediaRequestHandler(SimpleHTTPRequestHandler):
 
         self.send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "方法不支持"})
 
+    def handle_lyrics_search(self, method: str) -> None:
+        if method != "POST":
+            self.send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "方法不支持"})
+            return
+
+        payload = self.read_json()
+        candidates = search_mainland_lyrics(payload)
+        self.send_json(
+            HTTPStatus.OK,
+            {
+                "candidates": candidates,
+                "providers": ["网易云音乐", "酷狗音乐"],
+            },
+        )
+
+    def handle_audiobooks_collection(self, method: str) -> None:
+        config = load_audiobook_config()
+        records = [normalize_audiobook_record(record) for record in config.get("books", [])]
+        if method == "GET":
+            visible = [
+                record for record in records if self.can_manage or bool(record.get("shared", True))
+            ]
+            visible.sort(key=lambda record: int(record.get("lastOpened") or 0), reverse=True)
+            self.send_json(
+                HTTPStatus.OK,
+                {
+                    "books": [
+                        public_audiobook_record(record, self.can_manage) for record in visible
+                    ],
+                    "canManage": self.can_manage,
+                },
+            )
+            return
+        if method == "POST":
+            self.require_manage()
+            payload = self.read_json()
+            raw_path = str(payload.get("path") or "").strip()
+            if not raw_path:
+                raise ValueError("请输入小说正文目录路径")
+            record = upsert_audiobook_record(
+                records,
+                raw_path,
+                title=str(payload.get("title") or ""),
+                shared=bool(payload.get("shared", True)),
+            )
+            config["books"] = records
+            save_audiobook_config(config)
+            self.send_json(
+                HTTPStatus.CREATED,
+                {"book": public_audiobook_record(record, True)},
+            )
+            return
+        self.send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "方法不支持"})
+
+    def handle_audiobook_item(self, method: str, book_id: str) -> None:
+        config = load_audiobook_config()
+        record = next(
+            (normalize_audiobook_record(item) for item in config.get("books", []) if item.get("id") == book_id),
+            None,
+        )
+        if record is None:
+            self.send_json(HTTPStatus.NOT_FOUND, {"error": "有声书不存在"})
+            return
+        if method == "GET":
+            self.require_audiobook_access(record)
+            self.send_json(
+                HTTPStatus.OK,
+                {"book": public_audiobook_record(record, self.can_manage)},
+            )
+            return
+        if method == "PATCH":
+            self.require_manage()
+            payload = self.read_json()
+            if "title" in payload:
+                record["title"] = clean_filename(str(payload["title"]))
+            if "shared" in payload:
+                record["shared"] = bool(payload["shared"])
+            record["lastOpened"] = now_ms()
+            for index, item in enumerate(config.get("books", [])):
+                if item.get("id") == book_id:
+                    config["books"][index] = record
+                    break
+            save_audiobook_config(config)
+            self.send_json(HTTPStatus.OK, {"book": public_audiobook_record(record, True)})
+            return
+        if method == "DELETE":
+            self.require_manage()
+            config["books"] = [
+                item for item in config.get("books", []) if item.get("id") != book_id
+            ]
+            save_audiobook_config(config)
+            self.send_json(HTTPStatus.OK, {"ok": True})
+            return
+        self.send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "方法不支持"})
+
+    def get_accessible_audiobook(self, book_id: str) -> tuple[dict, Path]:
+        config = load_audiobook_config()
+        record = next(
+            (normalize_audiobook_record(item) for item in config.get("books", []) if item.get("id") == book_id),
+            None,
+        )
+        if record is None:
+            raise FileNotFoundError("有声书不存在")
+        self.require_audiobook_access(record)
+        root = safe_audiobook_root(record)
+        if root is None:
+            raise FileNotFoundError("小说目录不可读取")
+        return record, root
+
+    def get_audiobook_chapter(self, book_id: str, chapter_id: str) -> tuple[dict, dict, Path]:
+        record, root = self.get_accessible_audiobook(book_id)
+        chapter = next(
+            (item for item in scan_audiobook_chapters(root) if item["id"] == chapter_id),
+            None,
+        )
+        if chapter is None:
+            raise FileNotFoundError("章节不存在")
+        return record, chapter, root
+
+    def handle_audiobook_chapters(self, method: str, book_id: str) -> None:
+        if method != "GET":
+            self.send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "方法不支持"})
+            return
+        record, root = self.get_accessible_audiobook(book_id)
+        chapters = scan_audiobook_chapters(root)
+        record["lastOpened"] = now_ms()
+        self.send_json(
+            HTTPStatus.OK,
+            {
+                "book": public_audiobook_record(record, self.can_manage),
+                "chapters": [public_chapter(chapter) for chapter in chapters],
+            },
+        )
+
+    def handle_audiobook_chapter(self, method: str, book_id: str, chapter_id: str) -> None:
+        if method != "GET":
+            self.send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "方法不支持"})
+            return
+        _record, chapter, _root = self.get_audiobook_chapter(book_id, chapter_id)
+        payload = public_chapter(chapter)
+        payload["text"] = chapter["_text"]
+        self.send_json(HTTPStatus.OK, {"chapter": payload})
+
+    def handle_audiobook_synthesis(self, method: str, book_id: str, chapter_id: str) -> None:
+        if method != "POST":
+            self.send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "方法不支持"})
+            return
+        _record, chapter, _root = self.get_audiobook_chapter(book_id, chapter_id)
+        payload = self.read_json()
+        capabilities = tts_capabilities()
+        engine = str(payload.get("engine") or capabilities.get("defaultEngine") or "")
+        voice = str(payload.get("voice") or capabilities.get("defaultVoice") or "")
+        try:
+            rate = min(
+                1.5,
+                max(
+                    0.7,
+                    float(payload.get("rate") or capabilities.get("defaultRate") or 1),
+                ),
+            )
+        except (TypeError, ValueError):
+            raise ValueError("朗读速度无效")
+        try:
+            target = synthesize_audiobook_chapter(
+                book_id,
+                chapter,
+                engine,
+                voice,
+                rate,
+                force=bool(payload.get("force", False)),
+            )
+        except RuntimeError as error:
+            self.send_json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": readable_tts_error(error)},
+            )
+            return
+        filename = target.name
+        audio_url = (
+            f"/api/audiobooks/{book_id}/chapters/{chapter_id}/audio?"
+            f"{urlencode({'file': filename})}"
+        )
+        self.send_json(
+            HTTPStatus.OK,
+            {
+                "audioUrl": audio_url,
+                "cached": True,
+                "engine": engine,
+                "voice": voice,
+                "rate": rate,
+            },
+        )
+
+    def handle_audiobook_audio(
+        self,
+        book_id: str,
+        chapter_id: str,
+        filename: str,
+        head_only: bool = False,
+    ) -> None:
+        self.get_audiobook_chapter(book_id, chapter_id)
+        if not filename or Path(filename).name != filename:
+            raise ValueError("音频缓存路径无效")
+        path = AUDIOBOOK_CACHE_DIR / book_id / filename
+        expected_prefix = f"{chapter_id}-"
+        if not filename.startswith(expected_prefix) or path.suffix.lower() not in {".mp3", ".m4a", ".wav"}:
+            raise PermissionError("音频缓存路径无效")
+        if not path.is_file():
+            raise FileNotFoundError("章节音频尚未生成")
+        self.stream_file(path, head_only=head_only)
+
+    def require_audiobook_access(self, record: dict) -> None:
+        if not self.can_manage and not bool(record.get("shared", True)):
+            raise PermissionError("该有声书未共享")
+
     def get_accessible_root(self, record_id: str) -> tuple[dict, Path]:
         config = load_config()
         record = get_record(config, record_id)
@@ -1029,7 +2195,10 @@ class MediaRequestHandler(SimpleHTTPRequestHandler):
                 chunk = file.read(min(1024 * 256, remaining))
                 if not chunk:
                     break
-                self.wfile.write(chunk)
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
                 remaining -= len(chunk)
 
 

@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Local Media Player</title>
-    <link rel="stylesheet" href="./styles.css?v=lyrics-redownload-20260614" />
+    <link rel="stylesheet" href="./styles.css?v=sleep-timer-20260728" />
   </head>
   <body>
     <div class="app-shell">
@@ -23,7 +23,7 @@
           </div>
         </div>
 
-        <button class="primary-action" id="pickDirectoryButton" type="button">
+        <button class="primary-action media-only" id="pickDirectoryButton" type="button">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2h6.5A2.5 2.5 0 0 1 21 9.5v7A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5z" />
             <path d="M12 11v5" />
@@ -40,7 +40,7 @@
           accept="audio/*,video/*,.aac,.aiff,.alac,.avi,.flac,.m4a,.m4v,.mkv,.mov,.mp3,.mp4,.mpeg,.mpg,.oga,.ogg,.ogv,.opus,.wav,.webm,.lrc,.txt"
         />
 
-        <form class="server-library-form hidden" id="serverLibraryForm" autocomplete="off">
+        <form class="server-library-form media-only hidden" id="serverLibraryForm" autocomplete="off">
           <label class="server-path-field">
             <span>电脑目录</span>
             <input id="serverPathInput" type="text" placeholder="/Users/you/Music" />
@@ -53,7 +53,7 @@
           </button>
         </form>
 
-        <section class="recent-section" aria-labelledby="recentTitle">
+        <section class="recent-section media-only" id="mediaRecentSection" aria-labelledby="recentTitle">
           <div class="section-heading">
             <h2 id="recentTitle">最近目录</h2>
             <button class="icon-button" id="clearRecentButton" type="button" title="清空记录" aria-label="清空记录">
@@ -69,12 +69,40 @@
           <div class="recent-list" id="recentList"></div>
         </section>
 
+        <form class="audiobook-library-form audiobook-only" id="audiobookLibraryForm" autocomplete="off">
+          <label class="server-path-field">
+            <span>正文目录</span>
+            <input
+              id="audiobookPathInput"
+              type="text"
+              placeholder="/Users/you/Novel/正文"
+            />
+          </label>
+          <label class="server-path-field">
+            <span>书名</span>
+            <input id="audiobookTitleInput" type="text" placeholder="自动使用目录名" />
+          </label>
+          <button class="primary-action" type="submit">导入有声书</button>
+        </form>
+
+        <section class="recent-section audiobook-only" aria-labelledby="audiobookTitle">
+          <div class="section-heading">
+            <h2 id="audiobookTitle">有声书架</h2>
+          </div>
+          <div class="recent-list" id="audiobookList"></div>
+        </section>
+
         <div class="status-line" id="permissionStatus">Chrome / Edge 支持目录读写缓存</div>
         <div class="lan-address muted" id="lanAddress">局域网 IP：启动 server.py 后显示</div>
       </aside>
 
       <main class="main-stage">
         <header class="toolbar">
+          <div class="segmented content-mode-switch" role="tablist" aria-label="内容类型">
+            <button class="segment active" type="button" data-content-mode="media">媒体</button>
+            <button class="segment" type="button" data-content-mode="audiobook">有声书</button>
+          </div>
+
           <div class="search-box">
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="m21 21-4.3-4.3" />
@@ -83,7 +111,7 @@
             <input id="searchInput" type="search" placeholder="搜索媒体" autocomplete="off" />
           </div>
 
-          <div class="segmented" role="tablist" aria-label="媒体类型">
+          <div class="segmented media-only" id="mediaTypeFilter" role="tablist" aria-label="媒体类型">
             <button class="segment active" type="button" data-filter="all">全部</button>
             <button class="segment" type="button" data-filter="audio">音乐</button>
             <button class="segment" type="button" data-filter="video">视频</button>
@@ -143,6 +171,63 @@
                     disabled
                   />
                   <span class="control-time" id="durationTimeLabel">0:00</span>
+                  <details class="sleep-timer" id="sleepTimerDetails">
+                    <summary
+                      class="sleep-timer-trigger"
+                      id="sleepTimerTrigger"
+                      title="定时关闭"
+                      aria-label="定时关闭"
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="12" cy="13" r="8" />
+                        <path d="M12 9v4l2.5 1.5" />
+                        <path d="M9 3h6" />
+                      </svg>
+                      <span class="sleep-timer-label" id="sleepTimerLabel"></span>
+                    </summary>
+                    <div class="sleep-timer-menu" role="dialog" aria-label="定时关闭设置">
+                      <div class="sleep-timer-heading">
+                        <strong>定时关闭</strong>
+                        <span id="sleepTimerStatus">未设置</span>
+                      </div>
+                      <div class="sleep-timer-presets" aria-label="倒计时选项">
+                        <button type="button" data-sleep-minutes="15">15 分钟</button>
+                        <button type="button" data-sleep-minutes="30">30 分钟</button>
+                        <button type="button" data-sleep-minutes="60">60 分钟</button>
+                        <button type="button" data-sleep-minutes="90">90 分钟</button>
+                      </div>
+                      <form class="sleep-timer-custom" id="sleepTimerCustomForm">
+                        <label for="sleepTimerMinutes">自定义</label>
+                        <input
+                          id="sleepTimerMinutes"
+                          type="number"
+                          min="1"
+                          max="1440"
+                          step="1"
+                          inputmode="numeric"
+                          placeholder="分钟"
+                          aria-label="自定义关闭分钟数"
+                          required
+                        />
+                        <button type="submit">开始</button>
+                      </form>
+                      <button
+                        class="sleep-timer-after-current"
+                        id="sleepTimerAfterCurrentButton"
+                        type="button"
+                      >
+                        播放完本文件后关闭
+                      </button>
+                      <button
+                        class="sleep-timer-cancel"
+                        id="sleepTimerCancelButton"
+                        type="button"
+                        disabled
+                      >
+                        取消定时关闭
+                      </button>
+                    </div>
+                  </details>
                 </div>
 
                 <div class="transport-row">
@@ -190,10 +275,10 @@
 
             <aside class="lyrics-panel" aria-label="歌词">
               <div class="lyrics-heading">
-                <span>歌词</span>
+                <span id="textPanelTitle">歌词</span>
                 <span id="lyricsStatus"></span>
               </div>
-              <div class="lyrics-tools">
+              <div class="lyrics-tools media-only">
                 <label class="hint-field">
                   <span>全局</span>
                   <input id="globalLyricHint" type="text" placeholder="歌手名 / 专辑名" autocomplete="off" />
@@ -219,6 +304,29 @@
                   <span>重新下载</span>
                 </button>
               </div>
+              <div class="audiobook-tools audiobook-only">
+                <label class="hint-field">
+                  <span>引擎</span>
+                  <select id="ttsEngineSelect" aria-label="TTS 引擎"></select>
+                </label>
+                <label class="hint-field">
+                  <span>声音</span>
+                  <select id="ttsVoiceSelect" aria-label="TTS 声音"></select>
+                </label>
+                <label class="hint-field">
+                  <span>语速</span>
+                  <select id="ttsRateSelect" aria-label="TTS 语速">
+                    <option value="0.8">0.8×</option>
+                    <option value="0.9" selected>0.9×</option>
+                    <option value="1">1.0×</option>
+                    <option value="1.2">1.2×</option>
+                    <option value="1.4">1.4×</option>
+                  </select>
+                </label>
+                <button class="lyric-action-button" id="regenerateChapterButton" type="button" disabled>
+                  重新生成
+                </button>
+              </div>
               <div class="lyrics-view" id="lyricsView">
                 <p class="muted-line">暂无歌词</p>
               </div>
@@ -228,6 +336,6 @@
       </main>
     </div>
 
-    <script src="./app.js?v=lyrics-redownload-20260614"></script>
+    <script src="./app.js?v=sleep-timer-20260728"></script>
   </body>
 </html>

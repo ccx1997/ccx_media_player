@@ -3,11 +3,37 @@
   const DB_VERSION = 1;
   const STORE_NAME = "recent-directories";
   const LRCLIB_SEARCH_URL = "https://lrclib.net/api/search";
+  const MAINLAND_LYRICS_SEARCH_URL = "/api/lyrics/search";
   const VOLUME_STORAGE_KEY = "local-media-player-volume";
   const MUTED_STORAGE_KEY = "local-media-player-muted";
   const GLOBAL_LYRIC_HINT_KEY = "local-media-player-global-lyric-hint";
   const TRACK_LYRIC_HINTS_KEY = "local-media-player-track-lyric-hints";
+  const AUDIOBOOK_PROGRESS_KEY = "local-media-player-audiobook-progress";
+  const TTS_ENGINE_KEY = "local-media-player-tts-engine";
+  const TTS_VOICE_KEY = "local-media-player-tts-voice";
+  const TTS_RATE_KEY = "local-media-player-tts-rate";
+  const TTS_DEFAULT_VERSION_KEY = "local-media-player-tts-default-version";
+  const TTS_DEFAULT_VERSION = "edge-xiaoxiao-090";
   const LOCAL_SHARE_SAMPLE_LIMIT = 24;
+  const LYRIC_SEARCH_TIMEOUT_MS = 12000;
+  const LYRIC_SEARCH_BATCH_SIZE = 2;
+  const CJK_VARIANT_PAIRS = [
+    ["张", "張"], ["国", "國"], ["荣", "榮"], ["风", "風"],
+    ["爱", "愛"], ["会", "會"], ["为", "為"], ["乐", "樂"],
+    ["后", "後"], ["过", "過"], ["还", "還"], ["这", "這"],
+    ["里", "裡"], ["梦", "夢"], ["时", "時"], ["间", "間"],
+    ["点", "點"], ["无", "無"], ["飞", "飛"], ["听", "聽"],
+    ["说", "說"], ["刘", "劉"], ["陈", "陳"], ["邓", "鄧"],
+    ["赵", "趙"], ["吴", "吳"], ["黄", "黃"], ["杨", "楊"],
+    ["萧", "蕭"], ["罗", "羅"], ["谭", "譚"], ["郑", "鄭"],
+    ["叶", "葉"], ["许", "許"], ["关", "關"], ["孙", "孫"],
+    ["马", "馬"], ["龙", "龍"], ["华", "華"], ["杰", "傑"],
+    ["伦", "倫"], ["凤", "鳳"], ["兰", "蘭"],
+  ];
+  const SIMPLIFIED_TO_TRADITIONAL = new Map(CJK_VARIANT_PAIRS);
+  const TRADITIONAL_TO_SIMPLIFIED = new Map(
+    CJK_VARIANT_PAIRS.map(([simplified, traditional]) => [traditional, simplified]),
+  );
 
   const AUDIO_EXTENSIONS = new Set([
     "aac",
@@ -45,6 +71,10 @@
   const els = {
     audioPlayer: document.querySelector("#audioPlayer"),
     audioStage: document.querySelector("#audioStage"),
+    audiobookLibraryForm: document.querySelector("#audiobookLibraryForm"),
+    audiobookList: document.querySelector("#audiobookList"),
+    audiobookPathInput: document.querySelector("#audiobookPathInput"),
+    audiobookTitleInput: document.querySelector("#audiobookTitleInput"),
     clearRecentButton: document.querySelector("#clearRecentButton"),
     currentTimeLabel: document.querySelector("#currentTimeLabel"),
     durationTimeLabel: document.querySelector("#durationTimeLabel"),
@@ -64,14 +94,29 @@
     playPauseButton: document.querySelector("#playPauseButton"),
     previousButton: document.querySelector("#previousButton"),
     recentList: document.querySelector("#recentList"),
+    regenerateChapterButton: document.querySelector("#regenerateChapterButton"),
     reloadLyricsButton: document.querySelector("#reloadLyricsButton"),
     searchInput: document.querySelector("#searchInput"),
     seekSlider: document.querySelector("#seekSlider"),
     serverLibraryForm: document.querySelector("#serverLibraryForm"),
     serverPathInput: document.querySelector("#serverPathInput"),
+    sleepTimerAfterCurrentButton: document.querySelector("#sleepTimerAfterCurrentButton"),
+    sleepTimerCancelButton: document.querySelector("#sleepTimerCancelButton"),
+    sleepTimerCustomForm: document.querySelector("#sleepTimerCustomForm"),
+    sleepTimerDetails: document.querySelector("#sleepTimerDetails"),
+    sleepTimerLabel: document.querySelector("#sleepTimerLabel"),
+    sleepTimerMinutes: document.querySelector("#sleepTimerMinutes"),
+    sleepTimerPresetButtons: document.querySelectorAll("[data-sleep-minutes]"),
+    sleepTimerStatus: document.querySelector("#sleepTimerStatus"),
+    sleepTimerTrigger: document.querySelector("#sleepTimerTrigger"),
     trackLyricHint: document.querySelector("#trackLyricHint"),
     trackPath: document.querySelector("#trackPath"),
     trackTitle: document.querySelector("#trackTitle"),
+    textPanelTitle: document.querySelector("#textPanelTitle"),
+    ttsEngineSelect: document.querySelector("#ttsEngineSelect"),
+    ttsRateSelect: document.querySelector("#ttsRateSelect"),
+    ttsVoiceSelect: document.querySelector("#ttsVoiceSelect"),
+    contentModeButtons: document.querySelectorAll("[data-content-mode]"),
     typeSegments: document.querySelectorAll("[data-filter]"),
     modeSegments: document.querySelectorAll("[data-mode]"),
     videoPlayer: document.querySelector("#videoPlayer"),
@@ -105,11 +150,23 @@
     serverModeAvailable: false,
     sourceKind: "empty",
     selectedType: "all",
+    sleepTimerDeadline: 0,
+    sleepTimerIntervalId: 0,
+    sleepTimerMode: "off",
     pendingLocalShareRecordId: "",
     syncedLyricIndex: -1,
     trackLyricHints: {},
     activeServerDirectory: null,
     activeUrlIsObject: false,
+    audiobookBooks: [],
+    audiobookCanManage: false,
+    audiobookProgress: {},
+    contentMode: "media",
+    activeAudiobook: null,
+    synthesisRequestId: 0,
+    synthesisLoading: false,
+    ttsCapabilities: null,
+    lastProgressSave: 0,
     lyricsHandles: new Map(),
   };
 
@@ -124,6 +181,7 @@
     bindEvents();
     restoreVolumePreference();
     restoreLyricHints();
+    restoreAudiobookProgress();
     updateLanAddress();
     showEmptyPlayer();
     setPlaybackButtons();
@@ -133,7 +191,11 @@
       setPermissionStatus("当前浏览器可选择文件，无法缓存目录或写入歌词");
     }
 
-    await refreshServerDirectories();
+    await Promise.all([
+      refreshServerDirectories(),
+      refreshAudiobooks(),
+      refreshTtsCapabilities(),
+    ]);
 
     if (!("indexedDB" in window)) {
       setPermissionStatus("当前浏览器不支持目录缓存");
@@ -151,6 +213,9 @@
   }
 
   function bindEvents() {
+    els.contentModeButtons.forEach((button) => {
+      button.addEventListener("click", () => setContentMode(button.dataset.contentMode));
+    });
     els.pickDirectoryButton.addEventListener("click", pickDirectory);
     els.fallbackFileInput.addEventListener("change", () => {
       openFallbackFiles(els.fallbackFileInput.files);
@@ -159,6 +224,21 @@
     els.serverLibraryForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       await addServerDirectory();
+    });
+    els.audiobookLibraryForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      await addAudiobook();
+    });
+    els.audiobookList.addEventListener("click", async (event) => {
+      const removeButton = event.target.closest("[data-remove-audiobook-id]");
+      if (removeButton) {
+        await removeAudiobook(removeButton.dataset.removeAudiobookId);
+        return;
+      }
+      const bookButton = event.target.closest("[data-audiobook-id]");
+      if (!bookButton) return;
+      const book = state.audiobookBooks.find((item) => item.id === bookButton.dataset.audiobookId);
+      if (book) await openAudiobook(book);
     });
     els.clearRecentButton.addEventListener("click", clearRecentDirectories);
     els.globalLyricHint.addEventListener("input", () => {
@@ -184,8 +264,27 @@
     els.mediaList.addEventListener("click", (event) => {
       const button = event.target.closest("[data-media-id]");
       if (!button) return;
+      if (state.synthesisLoading) {
+        setPermissionStatus("当前章节语音仍在生成，请稍候");
+        return;
+      }
       const item = state.mediaItems.find((entry) => entry.id === button.dataset.mediaId);
       if (item) playItem(item, { autoplay: true });
+    });
+    els.ttsEngineSelect.addEventListener("change", () => {
+      renderTtsVoiceOptions();
+      savePlaybackPreference(TTS_ENGINE_KEY, els.ttsEngineSelect.value);
+      savePlaybackPreference(TTS_VOICE_KEY, els.ttsVoiceSelect.value);
+    });
+    els.ttsVoiceSelect.addEventListener("change", () => {
+      savePlaybackPreference(TTS_VOICE_KEY, els.ttsVoiceSelect.value);
+    });
+    els.ttsRateSelect.addEventListener("change", () => {
+      savePlaybackPreference(TTS_RATE_KEY, els.ttsRateSelect.value);
+    });
+    els.regenerateChapterButton.addEventListener("click", async () => {
+      if (!state.activeItem?.isAudiobook) return;
+      await playItem(state.activeItem, { autoplay: true, forceSynthesis: true });
     });
 
     els.recentList.addEventListener("change", async (event) => {
@@ -206,6 +305,18 @@
 
     els.recentList.addEventListener("click", async (event) => {
       if (event.target.closest("[data-server-share-id],[data-local-share-id]")) return;
+
+      const removeServerButton = event.target.closest("[data-remove-server-recent-id]");
+      if (removeServerButton) {
+        await removeServerRecentDirectory(removeServerButton.dataset.removeServerRecentId);
+        return;
+      }
+
+      const removeLocalButton = event.target.closest("[data-remove-local-recent-id]");
+      if (removeLocalButton) {
+        await removeLocalRecentDirectory(removeLocalButton.dataset.removeLocalRecentId);
+        return;
+      }
 
       const serverButton = event.target.closest("[data-server-recent-id]");
       if (serverButton) {
@@ -247,6 +358,22 @@
     els.playPauseButton.addEventListener("click", togglePlayPause);
     els.nextButton.addEventListener("click", () => playNext({ auto: false }));
     els.muteButton.addEventListener("click", toggleMute);
+    els.sleepTimerPresetButtons.forEach((button) => {
+      button.addEventListener("click", () => {
+        scheduleSleepTimer(Number(button.dataset.sleepMinutes));
+      });
+    });
+    els.sleepTimerCustomForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      scheduleSleepTimer(Number(els.sleepTimerMinutes.value));
+    });
+    els.sleepTimerAfterCurrentButton.addEventListener("click", scheduleSleepAfterCurrent);
+    els.sleepTimerCancelButton.addEventListener("click", () => cancelSleepTimer());
+    document.addEventListener("click", (event) => {
+      if (els.sleepTimerDetails.open && !els.sleepTimerDetails.contains(event.target)) {
+        els.sleepTimerDetails.open = false;
+      }
+    });
     els.volumeSlider.addEventListener("input", () => {
       setVolume(Number(els.volumeSlider.value), { persist: true });
     });
@@ -267,6 +394,7 @@
       player.addEventListener("timeupdate", () => {
         updateSyncedLyrics();
         updatePlaybackControls();
+        saveAudiobookProgress();
       });
       player.addEventListener("loadedmetadata", () => {
         if (!state.activeItem || player !== state.activeMedia) return;
@@ -274,6 +402,7 @@
           ? player.duration
           : null;
         updateDurationInList(state.activeItem);
+        restoreActiveAudiobookPosition();
         updatePlaybackControls();
       });
       player.addEventListener("durationchange", updatePlaybackControls);
@@ -284,9 +413,353 @@
         updatePlaybackControls();
       });
       player.addEventListener("play", updatePlaybackControls);
-      player.addEventListener("pause", updatePlaybackControls);
+      player.addEventListener("pause", () => {
+        saveAudiobookProgress({ force: true });
+        updatePlaybackControls();
+      });
       player.addEventListener("volumechange", updateVolumeControls);
     });
+  }
+
+  function setContentMode(mode) {
+    const nextMode = mode === "audiobook" ? "audiobook" : "media";
+    if (state.contentMode === nextMode) return;
+    state.contentMode = nextMode;
+    document.body.classList.toggle("audiobook-mode", nextMode === "audiobook");
+    els.contentModeButtons.forEach((button) => {
+      button.classList.toggle("active", button.dataset.contentMode === nextMode);
+    });
+    els.textPanelTitle.textContent = nextMode === "audiobook" ? "正文" : "歌词";
+    els.searchInput.placeholder = nextMode === "audiobook" ? "搜索章节" : "搜索媒体";
+    els.searchInput.value = "";
+    state.searchText = "";
+
+    state.activeItem = null;
+    state.activeAudiobook = null;
+    state.mediaItems = [];
+    state.filteredItems = [];
+    state.rootName = "";
+    state.sourceKind = "empty";
+    clearActiveUrl();
+    stopPlayers();
+    clearLyrics(nextMode === "audiobook" ? "请选择一本有声书" : "暂无歌词");
+    showEmptyPlayer();
+    renderMediaList();
+    updateLibrarySummary();
+    renderAudiobookList();
+  }
+
+  async function refreshAudiobooks() {
+    try {
+      const response = await fetch("/api/audiobooks", {
+        headers: { Accept: "application/json" },
+      });
+      if (!response.ok) {
+        state.audiobookBooks = [];
+        renderAudiobookList();
+        return;
+      }
+      const payload = await readApiPayload(response);
+      state.audiobookBooks = payload.books || [];
+      state.audiobookCanManage = Boolean(payload.canManage);
+      renderAudiobookList();
+    } catch (error) {
+      console.warn("有声书架载入失败", error);
+      state.audiobookBooks = [];
+      renderAudiobookList();
+    }
+  }
+
+  function renderAudiobookList() {
+    els.audiobookList.innerHTML = "";
+    if (!state.audiobookBooks.length) {
+      const empty = document.createElement("div");
+      empty.className = "recent-empty";
+      empty.textContent = "尚未导入有声书";
+      els.audiobookList.append(empty);
+      return;
+    }
+
+    state.audiobookBooks.forEach((book) => {
+      const row = document.createElement("div");
+      row.className = "recent-item server";
+      row.classList.toggle("active", state.activeAudiobook?.id === book.id);
+
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "recent-main";
+      button.dataset.audiobookId = book.id;
+      const name = document.createElement("span");
+      name.className = "recent-name";
+      name.textContent = book.title;
+      const meta = document.createElement("span");
+      meta.className = "recent-date";
+      const current = state.audiobookProgress[`${book.id}:current`];
+      meta.textContent = current
+        ? `${book.chapterCount} 章 · 有续播进度`
+        : `${book.chapterCount} 章`;
+      button.append(name, meta);
+      row.append(button);
+
+      if (book.canManage) {
+        const actions = document.createElement("span");
+        actions.className = "recent-actions";
+        const remove = createRecentRemoveButton("audiobook", book);
+        actions.append(remove);
+        row.append(actions);
+      }
+      els.audiobookList.append(row);
+    });
+  }
+
+  async function addAudiobook() {
+    const path = els.audiobookPathInput.value.trim();
+    if (!path) {
+      setPermissionStatus("请输入小说正文目录路径");
+      return;
+    }
+    try {
+      setPermissionStatus("正在扫描小说章节...");
+      const response = await fetch("/api/audiobooks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          path,
+          title: els.audiobookTitleInput.value.trim(),
+          shared: true,
+        }),
+      });
+      const payload = await readApiPayload(response);
+      if (!response.ok) throw new Error(payload.error || "导入失败");
+      els.audiobookPathInput.value = "";
+      els.audiobookTitleInput.value = "";
+      await refreshAudiobooks();
+      await openAudiobook(payload.book);
+      setPermissionStatus(`已导入《${payload.book.title}》`);
+    } catch (error) {
+      console.error(error);
+      setPermissionStatus(error.message || "有声书导入失败");
+    }
+  }
+
+  async function removeAudiobook(id) {
+    const book = state.audiobookBooks.find((item) => item.id === id);
+    if (!book) return;
+    if (!window.confirm(`从书架移除《${book.title}》？原小说文件和已生成音频不会被删除。`)) {
+      return;
+    }
+    try {
+      const response = await fetch(`/api/audiobooks/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        headers: { Accept: "application/json" },
+      });
+      const payload = await readApiPayload(response);
+      if (!response.ok) throw new Error(payload.error || "移除失败");
+      if (state.activeAudiobook?.id === id) {
+        state.activeAudiobook = null;
+        state.activeItem = null;
+        state.mediaItems = [];
+        state.filteredItems = [];
+        clearActiveUrl();
+        stopPlayers();
+        showEmptyPlayer();
+        clearLyrics("请选择一本有声书");
+        renderMediaList();
+      }
+      await refreshAudiobooks();
+      setPermissionStatus("已从书架移除，原小说文件未删除");
+    } catch (error) {
+      console.error(error);
+      setPermissionStatus(error.message || "移除有声书失败");
+    }
+  }
+
+  async function openAudiobook(book) {
+    try {
+      setPermissionStatus("正在整理章节...");
+      state.activeAudiobook = book;
+      state.activeServerDirectory = null;
+      state.rootHandle = null;
+      state.rootName = book.title;
+      state.sourceKind = "audiobook";
+      state.activeItem = null;
+      state.mediaItems = [];
+      state.filteredItems = [];
+      clearActiveUrl();
+      stopPlayers();
+      showEmptyPlayer();
+      clearLyrics("请选择章节开始朗读");
+      renderAudiobookList();
+      renderMediaList();
+
+      const response = await fetch(
+        `/api/audiobooks/${encodeURIComponent(book.id)}/chapters`,
+        { headers: { Accept: "application/json" } },
+      );
+      const payload = await readApiPayload(response);
+      if (!response.ok) throw new Error(payload.error || "章节载入失败");
+      state.activeAudiobook = payload.book || book;
+      state.rootName = state.activeAudiobook.title;
+      state.mediaItems = (payload.chapters || []).map((chapter, index) =>
+        toAudiobookChapter(state.activeAudiobook, chapter, index),
+      );
+      applyFilters();
+      updateLibrarySummary();
+      renderAudiobookList();
+      setPermissionStatus(
+        `已载入 ${state.mediaItems.length} 章；首次播放会生成并缓存语音`,
+      );
+    } catch (error) {
+      console.error(error);
+      setPermissionStatus(error.message || "有声书载入失败");
+    }
+  }
+
+  function toAudiobookChapter(book, chapter, index) {
+    const progress = state.audiobookProgress[`${book.id}:${chapter.id}`] || {};
+    return {
+      ...chapter,
+      baseName: chapter.title,
+      duration: Number(progress.duration) || null,
+      extension: "tts",
+      folderPath: chapter.part,
+      id: `audiobook:${book.id}:${chapter.id}`,
+      isAudiobook: true,
+      audiobookBookId: book.id,
+      audiobookChapterId: chapter.id,
+      name: chapter.title,
+      path: chapter.path,
+      sequenceIndex: index,
+      source: "server",
+      type: "audio",
+    };
+  }
+
+  async function refreshTtsCapabilities() {
+    try {
+      const response = await fetch("/api/tts/capabilities", {
+        headers: { Accept: "application/json" },
+      });
+      const payload = await readApiPayload(response);
+      if (!response.ok) throw new Error(payload.error || "TTS 配置读取失败");
+      state.ttsCapabilities = payload;
+      renderTtsEngineOptions();
+    } catch (error) {
+      console.warn(error);
+      state.ttsCapabilities = { engines: [], defaultEngine: "", defaultVoice: "" };
+      renderTtsEngineOptions();
+    }
+  }
+
+  function renderTtsEngineOptions() {
+    const capabilities = state.ttsCapabilities || { engines: [] };
+    const shouldApplyDefaults =
+      readPlaybackPreference(TTS_DEFAULT_VERSION_KEY) !== TTS_DEFAULT_VERSION;
+    const preferred = shouldApplyDefaults ? "" : readPlaybackPreference(TTS_ENGINE_KEY);
+    els.ttsEngineSelect.innerHTML = "";
+    capabilities.engines.forEach((engine) => {
+      const option = document.createElement("option");
+      option.value = engine.id;
+      option.textContent = engine.available ? engine.name : `${engine.name}（未安装）`;
+      option.disabled = !engine.available;
+      els.ttsEngineSelect.append(option);
+    });
+    const selected = capabilities.engines.find(
+      (engine) => engine.available && engine.id === preferred,
+    );
+    els.ttsEngineSelect.value = selected?.id || capabilities.defaultEngine || "";
+    renderTtsVoiceOptions();
+    const savedRate = shouldApplyDefaults
+      ? Number.NaN
+      : Number(readPlaybackPreference(TTS_RATE_KEY));
+    if ([0.8, 0.9, 1, 1.2, 1.4].includes(savedRate)) {
+      els.ttsRateSelect.value = String(savedRate);
+    } else {
+      els.ttsRateSelect.value = String(capabilities.defaultRate || 1);
+    }
+    if (shouldApplyDefaults) {
+      savePlaybackPreference(TTS_ENGINE_KEY, els.ttsEngineSelect.value);
+      savePlaybackPreference(TTS_VOICE_KEY, els.ttsVoiceSelect.value);
+      savePlaybackPreference(TTS_RATE_KEY, els.ttsRateSelect.value);
+      savePlaybackPreference(TTS_DEFAULT_VERSION_KEY, TTS_DEFAULT_VERSION);
+    }
+  }
+
+  function renderTtsVoiceOptions() {
+    const engine = state.ttsCapabilities?.engines?.find(
+      (item) => item.id === els.ttsEngineSelect.value,
+    );
+    const shouldApplyDefaults =
+      readPlaybackPreference(TTS_DEFAULT_VERSION_KEY) !== TTS_DEFAULT_VERSION;
+    const preferred = shouldApplyDefaults ? "" : readPlaybackPreference(TTS_VOICE_KEY);
+    els.ttsVoiceSelect.innerHTML = "";
+    (engine?.voices || []).forEach((voice) => {
+      const option = document.createElement("option");
+      option.value = voice.id;
+      option.textContent = voice.name;
+      els.ttsVoiceSelect.append(option);
+    });
+    const voices = engine?.voices || [];
+    const available = voices.some((voice) => voice.id === preferred);
+    const engineDefault = voices.some(
+      (voice) => voice.id === state.ttsCapabilities?.defaultVoice,
+    )
+      ? state.ttsCapabilities.defaultVoice
+      : voices[0]?.id || "";
+    els.ttsVoiceSelect.value = available ? preferred : engineDefault;
+  }
+
+  function getTtsSettings() {
+    return {
+      engine: els.ttsEngineSelect.value,
+      voice: els.ttsVoiceSelect.value,
+      rate: Number(els.ttsRateSelect.value) || 1,
+    };
+  }
+
+  function getTtsSignature() {
+    const settings = getTtsSettings();
+    return `${settings.engine}:${settings.voice}:${settings.rate}`;
+  }
+
+  function restoreAudiobookProgress() {
+    try {
+      const value = JSON.parse(readPlaybackPreference(AUDIOBOOK_PROGRESS_KEY) || "{}");
+      state.audiobookProgress = value && typeof value === "object" ? value : {};
+    } catch (error) {
+      state.audiobookProgress = {};
+    }
+  }
+
+  function saveAudiobookProgress(options = {}) {
+    const item = state.activeItem;
+    const player = state.activeMedia;
+    if (!item?.isAudiobook || !player || !Number.isFinite(player.currentTime)) return;
+    const now = Date.now();
+    if (!options.force && now - state.lastProgressSave < 2000) return;
+    state.lastProgressSave = now;
+    const bookId = item.audiobookBookId;
+    state.audiobookProgress[`${bookId}:${item.audiobookChapterId}`] = {
+      time: player.currentTime,
+      duration: Number.isFinite(player.duration) ? player.duration : item.duration || 0,
+      updated: now,
+    };
+    state.audiobookProgress[`${bookId}:current`] = item.audiobookChapterId;
+    savePlaybackPreference(AUDIOBOOK_PROGRESS_KEY, JSON.stringify(state.audiobookProgress));
+  }
+
+  function restoreActiveAudiobookPosition() {
+    const item = state.activeItem;
+    const player = state.activeMedia;
+    if (!item?.isAudiobook || !player || item.resumeApplied) return;
+    item.resumeApplied = true;
+    const progress =
+      state.audiobookProgress[`${item.audiobookBookId}:${item.audiobookChapterId}`];
+    const time = Number(progress?.time);
+    if (Number.isFinite(time) && time > 3 && time < player.duration - 5) {
+      player.currentTime = time;
+      setPermissionStatus(`已从 ${formatClock(time)} 继续朗读`);
+    }
   }
 
   async function pickDirectory() {
@@ -1006,7 +1479,8 @@
   function applyFilters() {
     const text = state.searchText;
     state.filteredItems = state.mediaItems.filter((item) => {
-      const typeMatches = state.selectedType === "all" || item.type === state.selectedType;
+      const typeMatches =
+        item.isAudiobook || state.selectedType === "all" || item.type === state.selectedType;
       if (!typeMatches) return false;
       if (!text) return true;
       return `${item.name} ${item.path}`.toLowerCase().includes(text);
@@ -1023,7 +1497,13 @@
     if (!state.filteredItems.length) {
       const empty = document.createElement("div");
       empty.className = "empty-list";
-      empty.textContent = state.mediaItems.length ? "没有匹配的媒体" : "请选择媒体目录";
+      empty.textContent = state.mediaItems.length
+        ? state.contentMode === "audiobook"
+          ? "没有匹配的章节"
+          : "没有匹配的媒体"
+        : state.contentMode === "audiobook"
+          ? "请从书架选择一本有声书"
+          : "请选择媒体目录";
       els.mediaList.append(empty);
       return;
     }
@@ -1037,8 +1517,8 @@
       button.classList.toggle("active", item.id === state.activeItem?.id);
 
       const icon = document.createElement("span");
-      icon.className = `media-icon ${item.type}`;
-      icon.innerHTML = getMediaIcon(item.type);
+      icon.className = `media-icon ${item.isAudiobook ? "audiobook" : item.type}`;
+      icon.innerHTML = getMediaIcon(item.isAudiobook ? "audiobook" : item.type);
 
       const text = document.createElement("span");
       const name = document.createElement("span");
@@ -1052,7 +1532,14 @@
       const duration = document.createElement("span");
       duration.className = "media-duration";
       duration.dataset.durationFor = item.id;
-      duration.textContent = formatDuration(item.duration);
+      const progress = item.isAudiobook
+        ? state.audiobookProgress[
+            `${item.audiobookBookId}:${item.audiobookChapterId}`
+          ]
+        : null;
+      duration.textContent = progress?.time > 3
+        ? `续 ${formatClock(progress.time)}`
+        : formatDuration(item.duration);
 
       button.append(icon, text, duration);
       fragment.append(button);
@@ -1063,6 +1550,24 @@
 
   async function playItem(item, options = {}) {
     try {
+      if (item.isAudiobook) {
+        const signature = getTtsSignature();
+        const needsSynthesis =
+          options.forceSynthesis || !item.mediaUrl || item.ttsSignature !== signature;
+        if (needsSynthesis) {
+          clearActiveUrl();
+          stopPlayers();
+          state.activeItem = item;
+          item.resumeApplied = false;
+          updateNowPlaying(item);
+          renderMediaList();
+          showPlayerFor("audio");
+          setPlaybackButtons();
+          await loadAudiobookChapterText(item);
+          await synthesizeAudiobookItem(item, { force: options.forceSynthesis });
+        }
+      }
+
       const source = await getPlayableSource(item);
       clearActiveUrl();
       stopPlayers();
@@ -1078,6 +1583,7 @@
       state.activeMedia = player;
       state.activeUrl = source.url;
       state.activeUrlIsObject = source.revoke;
+      item.resumeApplied = false;
       updateNowPlaying(item);
       renderMediaList();
       showPlayerFor(item.type);
@@ -1093,7 +1599,10 @@
         player.load();
       }
 
-      if (item.type === "audio") {
+      if (item.isAudiobook) {
+        await loadAudiobookChapterText(item);
+        renderAudiobookChapterText(item);
+      } else if (item.type === "audio") {
         ensureLyricsFor(item);
       } else {
         clearLyrics("视频无歌词");
@@ -1101,8 +1610,79 @@
       updatePlaybackControls();
     } catch (error) {
       console.error(error);
-      setPermissionStatus("媒体加载失败");
+      setPermissionStatus(error.message || (item.isAudiobook ? "章节朗读失败" : "媒体加载失败"));
+    } finally {
+      state.synthesisLoading = false;
+      updateAudiobookControls();
     }
+  }
+
+  async function synthesizeAudiobookItem(item, options = {}) {
+    if (!item.isAudiobook) return;
+    const requestId = state.synthesisRequestId + 1;
+    state.synthesisRequestId = requestId;
+    state.synthesisLoading = true;
+    updateAudiobookControls();
+    const settings = getTtsSettings();
+    if (!settings.engine || !settings.voice) {
+      throw new Error("没有可用的中文 TTS 语音");
+    }
+    setPermissionStatus(
+      options.force ? "正在重新生成章节语音..." : "首次播放，正在生成章节语音...",
+    );
+    const response = await fetch(
+      `/api/audiobooks/${encodeURIComponent(item.audiobookBookId)}/chapters/${encodeURIComponent(item.audiobookChapterId)}/synthesize`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ ...settings, force: Boolean(options.force) }),
+      },
+    );
+    const payload = await readApiPayload(response);
+    if (!response.ok) throw new Error(payload.error || "章节语音生成失败");
+    if (state.synthesisRequestId !== requestId) {
+      throw new Error("已取消上一章节的语音生成");
+    }
+    item.mediaUrl = payload.audioUrl;
+    item.ttsSignature = getTtsSignature();
+    setPermissionStatus(payload.cached ? "章节语音已就绪并缓存" : "章节语音已生成");
+  }
+
+  async function loadAudiobookChapterText(item) {
+    if (!item.isAudiobook || item.chapterText) {
+      if (item.chapterText) renderAudiobookChapterText(item);
+      return;
+    }
+    const response = await fetch(
+      `/api/audiobooks/${encodeURIComponent(item.audiobookBookId)}/chapters/${encodeURIComponent(item.audiobookChapterId)}`,
+      { headers: { Accept: "application/json" } },
+    );
+    const payload = await readApiPayload(response);
+    if (!response.ok) throw new Error(payload.error || "章节正文读取失败");
+    item.chapterText = payload.chapter?.text || "";
+    renderAudiobookChapterText(item);
+  }
+
+  function renderAudiobookChapterText(item) {
+    if (!item?.isAudiobook || state.activeItem?.id !== item.id) return;
+    els.lyricsView.innerHTML = "";
+    const fragment = document.createDocumentFragment();
+    (item.chapterText || "").split(/\n+/).forEach((text) => {
+      const paragraphText = text.trim();
+      if (!paragraphText) return;
+      const paragraph = document.createElement("p");
+      paragraph.className = "novel-paragraph";
+      paragraph.textContent = paragraphText;
+      fragment.append(paragraph);
+    });
+    if (!fragment.childNodes.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted-line";
+      empty.textContent = "正文为空";
+      fragment.append(empty);
+    }
+    els.lyricsView.append(fragment);
+    setLyricsStatus(`${item.characterCount || 0} 字`);
   }
 
   async function getPlayableSource(item) {
@@ -1137,9 +1717,11 @@
     if (!state.activeMedia) return;
     try {
       await state.activeMedia.play();
-      setPermissionStatus(
-        state.canWrite ? "正在播放，可下载歌词" : "正在播放，目录只读",
-      );
+      setPermissionStatus(state.activeItem?.isAudiobook
+        ? `正在朗读 · ${els.ttsVoiceSelect.selectedOptions[0]?.textContent || "中文语音"}`
+        : state.canWrite
+          ? "正在播放，可下载歌词"
+          : "正在播放，目录只读");
     } catch (error) {
       console.warn("播放被浏览器拦截", error);
       setPermissionStatus("已载入，点击播放按钮继续");
@@ -1217,6 +1799,111 @@
     updateVolumeControls();
   }
 
+  function scheduleSleepTimer(minutes) {
+    const normalizedMinutes = Math.round(Number(minutes));
+    if (
+      !Number.isFinite(normalizedMinutes)
+      || normalizedMinutes < 1
+      || normalizedMinutes > 1440
+    ) {
+      els.sleepTimerMinutes.setCustomValidity("请输入 1–1440 分钟");
+      els.sleepTimerMinutes.reportValidity();
+      els.sleepTimerMinutes.setCustomValidity("");
+      els.sleepTimerMinutes.focus();
+      return;
+    }
+
+    clearSleepTimerInterval();
+    state.sleepTimerMode = "deadline";
+    state.sleepTimerDeadline = Date.now() + normalizedMinutes * 60 * 1000;
+    state.sleepTimerIntervalId = window.setInterval(checkSleepTimer, 1000);
+    els.sleepTimerMinutes.value = "";
+    els.sleepTimerDetails.open = false;
+    updateSleepTimerUI();
+    setPermissionStatus(`已设置 ${normalizedMinutes} 分钟后停止播放`);
+  }
+
+  function scheduleSleepAfterCurrent() {
+    if (!state.activeItem || !state.activeMedia) {
+      els.sleepTimerStatus.textContent = "请先播放一个文件";
+      return;
+    }
+
+    clearSleepTimerInterval();
+    state.sleepTimerMode = "after-current";
+    state.sleepTimerDeadline = 0;
+    els.sleepTimerDetails.open = false;
+    updateSleepTimerUI();
+    setPermissionStatus("已设置播放完本文件后停止");
+  }
+
+  function cancelSleepTimer(options = {}) {
+    const wasActive = state.sleepTimerMode !== "off";
+    clearSleepTimerInterval();
+    state.sleepTimerMode = "off";
+    state.sleepTimerDeadline = 0;
+    els.sleepTimerDetails.open = false;
+    updateSleepTimerUI();
+    if (wasActive && !options.silent) {
+      setPermissionStatus("已取消定时关闭");
+    }
+  }
+
+  function clearSleepTimerInterval() {
+    if (!state.sleepTimerIntervalId) return;
+    window.clearInterval(state.sleepTimerIntervalId);
+    state.sleepTimerIntervalId = 0;
+  }
+
+  function checkSleepTimer() {
+    if (
+      state.sleepTimerMode !== "deadline"
+      || state.sleepTimerDeadline - Date.now() > 0
+    ) {
+      updateSleepTimerUI();
+      return;
+    }
+    stopPlaybackForSleepTimer("定时关闭时间已到，已停止播放");
+  }
+
+  function stopPlaybackForSleepTimer(message) {
+    if (state.activeMedia && !state.activeMedia.paused) {
+      state.activeMedia.pause();
+    }
+    cancelSleepTimer({ silent: true });
+    setPermissionStatus(message);
+    updatePlaybackControls();
+  }
+
+  function updateSleepTimerUI() {
+    const isActive = state.sleepTimerMode !== "off";
+    let label = "";
+    let status = "未设置";
+    let title = "定时关闭";
+
+    if (state.sleepTimerMode === "deadline") {
+      const remainingSeconds = Math.max(
+        0,
+        Math.ceil((state.sleepTimerDeadline - Date.now()) / 1000),
+      );
+      label = formatClock(remainingSeconds);
+      status = `${label} 后停止`;
+      title = `定时关闭：剩余 ${label}`;
+    } else if (state.sleepTimerMode === "after-current") {
+      label = "本文件";
+      status = "播完本文件后停止";
+      title = "定时关闭：播完本文件后停止";
+    }
+
+    els.sleepTimerLabel.textContent = label;
+    els.sleepTimerStatus.textContent = status;
+    els.sleepTimerTrigger.classList.toggle("active", isActive);
+    els.sleepTimerTrigger.title = title;
+    els.sleepTimerTrigger.setAttribute("aria-label", title);
+    els.sleepTimerCancelButton.disabled = !isActive;
+    els.sleepTimerAfterCurrentButton.disabled = !state.activeItem || !state.activeMedia;
+  }
+
   function restoreVolumePreference() {
     const storedVolume = readPlaybackPreference(VOLUME_STORAGE_KEY);
     const storedMuted = readPlaybackPreference(MUTED_STORAGE_KEY);
@@ -1286,6 +1973,7 @@
     els.playPauseButton.title = isPlaying ? "暂停" : "播放";
     els.playPauseButton.setAttribute("aria-label", isPlaying ? "暂停" : "播放");
     updateVolumeControls();
+    updateSleepTimerUI();
   }
 
   function updateVolumeControls() {
@@ -1348,6 +2036,11 @@
 
   function handleMediaEnded() {
     if (!state.activeItem) return;
+    saveAudiobookProgress({ force: true });
+    if (state.sleepTimerMode === "after-current") {
+      stopPlaybackForSleepTimer("本文件已播放完，已停止播放");
+      return;
+    }
     if (state.playbackMode === "repeat-one") {
       playItem(state.activeItem, { restart: true });
       return;
@@ -1371,12 +2064,12 @@
 
   async function redownloadActiveLyrics() {
     if (state.lyricLoading) return;
-    if (state.activeItem?.type !== "audio") return;
+    if (state.activeItem?.type !== "audio" || state.activeItem?.isAudiobook) return;
     await ensureLyricsFor(state.activeItem, { force: true });
   }
 
   async function ensureLyricsFor(item, options = {}) {
-    if (item.type !== "audio") return;
+    if (item.type !== "audio" || item.isAudiobook) return;
 
     const force = Boolean(options.force);
     const requestId = state.lyricRequestId + 1;
@@ -1478,20 +2171,20 @@
     if (!inferred.title) return null;
 
     const hints = getLyricSearchHints(item);
-    const candidates = await searchLyrics(inferred, item.duration, hints);
+    const metadataHints = getLyricMetadataHints(item, inferred);
+    const candidates = await searchLyrics(inferred, item.duration, hints, metadataHints);
     if (!candidates.length) return null;
 
     const ranked = candidates
       .map((candidate) => ({
         candidate,
-        score: scoreCandidate(candidate, inferred, item.duration, hints),
+        score: scoreCandidate(candidate, inferred, item.duration, hints, metadataHints),
       }))
       .sort((a, b) => b.score - a.score);
 
-    const best = ranked.find(({ candidate }) => {
-      const lyrics = getCandidateLyrics(candidate);
-      return lyrics && !candidate.instrumental;
-    });
+    const best = ranked.find(({ candidate }) =>
+      isUsableLyricsCandidate(candidate, inferred, hints, metadataHints),
+    );
 
     if (!best) return null;
     return {
@@ -1500,80 +2193,245 @@
     };
   }
 
-  async function searchLyrics(inferred, duration, hints) {
-    const urls = buildLyricsSearchUrls(inferred, duration, hints);
+  async function searchLyrics(inferred, duration, hints, metadataHints = []) {
     const allResults = [];
     const seen = new Set();
+    const addResults = (results) => {
+      results.forEach((result) => {
+        const key = result.id || `${result.provider || ""}-${result.artistName}-${result.name}-${result.albumName}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        allResults.push(result);
+      });
+    };
 
-    for (const url of urls) {
-      try {
-        const response = await fetch(url, {
-          headers: { Accept: "application/json" },
-        });
-        if (!response.ok) continue;
-        const results = await response.json();
-        if (!Array.isArray(results)) continue;
-        results.forEach((result) => {
-          const key = result.id || `${result.artistName}-${result.name}-${result.albumName}`;
-          if (seen.has(key)) return;
-          seen.add(key);
-          allResults.push(result);
-        });
-        if (allResults.some((result) => getCandidateLyrics(result))) {
-          break;
-        }
-      } catch (error) {
-        console.warn("歌词查询失败", error);
+    if (canUseMainlandLyricsSearch()) {
+      addResults(await fetchMainlandLyricsSearchResults(inferred, duration, hints));
+      if (
+        allResults.some((result) =>
+          isUsableLyricsCandidate(result, inferred, hints, metadataHints),
+        )
+      ) {
+        return allResults;
+      }
+    }
+
+    const urls = buildLyricsSearchUrls(inferred, duration, hints);
+
+    for (const batch of chunkArray(urls, LYRIC_SEARCH_BATCH_SIZE)) {
+      const resultSets = await Promise.all(batch.map(fetchLyricsSearchResults));
+      resultSets.forEach(addResults);
+      if (
+        allResults.some((result) =>
+          isUsableLyricsCandidate(result, inferred, hints, metadataHints),
+        )
+      ) {
+        break;
       }
     }
 
     return allResults;
   }
 
+  function canUseMainlandLyricsSearch() {
+    return state.serverModeAvailable && window.location.protocol.startsWith("http");
+  }
+
+  async function fetchMainlandLyricsSearchResults(inferred, duration, hints) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), LYRIC_SEARCH_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(MAINLAND_LYRICS_SEARCH_URL, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          title: inferred.title,
+          artist: inferred.artist,
+          duration: Number.isFinite(duration) ? Math.round(duration) : null,
+          hints,
+          queries: buildMainlandLyricsSearchQueries(inferred, hints),
+        }),
+        signal: controller.signal,
+      });
+      if (!response.ok) return [];
+      const payload = await response.json();
+      return Array.isArray(payload?.candidates) ? payload.candidates : [];
+    } catch (error) {
+      if (error?.name !== "AbortError") {
+        console.warn("大陆歌词源查询失败", error);
+      }
+      return [];
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  async function fetchLyricsSearchResults(url) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), LYRIC_SEARCH_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(url, {
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+      if (!response.ok) return [];
+      const results = await response.json();
+      return Array.isArray(results) ? results : [];
+    } catch (error) {
+      if (error?.name !== "AbortError") {
+        console.warn("歌词查询失败", error);
+      }
+      return [];
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  function chunkArray(values, size) {
+    const chunks = [];
+    for (let index = 0; index < values.length; index += size) {
+      chunks.push(values.slice(index, index + size));
+    }
+    return chunks;
+  }
+
+  function buildMainlandLyricsSearchQueries(inferred, hints = []) {
+    const hintTexts = uniqueWords(hints);
+    const titleBases = uniqueWords([
+      inferred.title,
+      ...hintTexts.filter((hint) => isLikelyTitleHint(hint, inferred)),
+    ]);
+    const artistBases = uniqueWords([
+      inferred.artist,
+      ...hintTexts.filter((hint) => !isLikelyTitleHint(hint, inferred)),
+    ]);
+    const titleVariants = uniqueRawTexts(
+      titleBases.flatMap(getSimplifiedFirstTextSearchVariants),
+    );
+    const artistVariants = uniqueRawTexts(
+      artistBases.flatMap(getSimplifiedFirstTextSearchVariants),
+    );
+    const queries = [];
+
+    artistVariants.forEach((artist) => {
+      titleVariants.forEach((title) => {
+        queries.push(`${artist} ${title}`);
+      });
+    });
+    titleVariants.forEach((title) => queries.push(title));
+
+    return uniqueRawTexts(queries).slice(0, LYRIC_SEARCH_BATCH_SIZE * 6);
+  }
+
   function buildLyricsSearchUrls(inferred, duration, hints = []) {
     const urls = [];
-    const addUrl = (url) => {
+    const addUrl = (params) => {
+      const url = new URL(LRCLIB_SEARCH_URL);
+      Object.entries(params).forEach(([key, value]) => {
+        if (value !== "" && value !== null && value !== undefined) {
+          url.searchParams.set(key, String(value));
+        }
+      });
       const href = url.toString();
       if (!urls.includes(href)) urls.push(href);
     };
     const hintTexts = uniqueWords(hints);
-    const artistHints = uniqueWords([
-      ...hintTexts,
-      inferred.artist,
+    const titleBases = uniqueWords([
+      inferred.title,
+      ...hintTexts.filter((hint) => isLikelyTitleHint(hint, inferred)),
     ]);
+    const artistBases = uniqueWords([
+      inferred.artist,
+      ...hintTexts.filter((hint) => !isLikelyTitleHint(hint, inferred)),
+    ]);
+    const titleVariants = uniqueRawTexts(titleBases.flatMap(getTextSearchVariants));
+    const artistVariants = uniqueRawTexts(artistBases.flatMap(getTextSearchVariants));
+    const phrasePieces = uniqueWords([...hintTexts, inferred.artist, inferred.title]);
 
-    const precise = new URL(LRCLIB_SEARCH_URL);
-    precise.searchParams.set("track_name", inferred.title);
-    if (artistHints[0]) {
-      precise.searchParams.set("artist_name", artistHints[0]);
-    }
-    if (Number.isFinite(duration)) {
-      precise.searchParams.set("duration", String(Math.round(duration)));
-    }
-    addUrl(precise);
+    getSearchPhraseVariants(phrasePieces).forEach((query) => addUrl({ q: query }));
 
-    if (inferred.artist && artistHints[0] !== inferred.artist) {
-      const artistPrecise = new URL(LRCLIB_SEARCH_URL);
-      artistPrecise.searchParams.set("track_name", inferred.title);
-      artistPrecise.searchParams.set("artist_name", inferred.artist);
-      addUrl(artistPrecise);
-    }
+    titleVariants.forEach((title) => {
+      if (!artistVariants.length) {
+        addUrl({ track_name: title });
+        if (Number.isFinite(duration)) {
+          addUrl({ track_name: title, duration: Math.round(duration) });
+        }
+        return;
+      }
 
-    if (hintTexts.length) {
-      const hinted = new URL(LRCLIB_SEARCH_URL);
-      hinted.searchParams.set("q", uniqueWords([...hintTexts, inferred.title]).join(" "));
-      addUrl(hinted);
-    }
+      artistVariants.forEach((artist) => {
+        addUrl({ track_name: title, artist_name: artist });
+        if (Number.isFinite(duration)) {
+          addUrl({
+            track_name: title,
+            artist_name: artist,
+            duration: Math.round(duration),
+          });
+        }
+      });
+    });
 
-    const fuzzy = new URL(LRCLIB_SEARCH_URL);
-    fuzzy.searchParams.set("q", uniqueWords([...hints, inferred.artist, inferred.title]).join(" "));
-    addUrl(fuzzy);
-
-    const titleOnly = new URL(LRCLIB_SEARCH_URL);
-    titleOnly.searchParams.set("q", inferred.title);
-    addUrl(titleOnly);
+    titleVariants.forEach((title) => addUrl({ q: title }));
 
     return urls;
+  }
+
+  function isLikelyTitleHint(hint, inferred) {
+    const title = compactSearchText(inferred.title);
+    const text = compactSearchText(hint);
+    if (!title || !text) return false;
+    return getTitleTextMatchLevel(text, title) > 0;
+  }
+
+  function getSearchPhraseVariants(pieces) {
+    const rawPieces = uniqueRawTexts(pieces);
+    if (!rawPieces.length) return [];
+
+    return uniqueRawTexts([
+      rawPieces.map((piece) => convertCjkText(piece, SIMPLIFIED_TO_TRADITIONAL)).join(" "),
+      rawPieces.join(" "),
+      rawPieces.map((piece) => convertCjkText(piece, TRADITIONAL_TO_SIMPLIFIED)).join(" "),
+    ]);
+  }
+
+  function getTextSearchVariants(value) {
+    const text = normalizeHintText(value);
+    if (!text) return [];
+
+    return uniqueRawTexts([
+      convertCjkText(text, SIMPLIFIED_TO_TRADITIONAL),
+      text,
+      convertCjkText(text, TRADITIONAL_TO_SIMPLIFIED),
+    ]);
+  }
+
+  function getSimplifiedFirstTextSearchVariants(value) {
+    const text = normalizeHintText(value);
+    if (!text) return [];
+
+    return uniqueRawTexts([
+      convertCjkText(text, TRADITIONAL_TO_SIMPLIFIED),
+      text,
+      convertCjkText(text, SIMPLIFIED_TO_TRADITIONAL),
+    ]);
+  }
+
+  function uniqueRawTexts(values) {
+    const result = [];
+    const seen = new Set();
+    values.forEach((value) => {
+      const text = normalizeHintText(value);
+      const key = text.toLowerCase();
+      if (!text || seen.has(key)) return;
+      seen.add(key);
+      result.push(text);
+    });
+    return result;
   }
 
   async function writeLyricsFile(item, lyrics) {
@@ -1624,7 +2482,7 @@
   function inferTrackInfo(baseName) {
     let clean = cleanTrackName(baseName);
 
-    const separatorMatch = clean.match(/^(.+?)\s+[-–—－]\s+(.+)$/);
+    const separatorMatch = clean.match(/^(.+?)\s*[-–—－]\s*(.+)$/);
     if (separatorMatch) {
       return {
         artist: cleanTrackName(separatorMatch[1]),
@@ -1646,23 +2504,32 @@
     };
   }
 
-  function scoreCandidate(candidate, inferred, duration, hints = []) {
+  function scoreCandidate(candidate, inferred, duration, hints = [], metadataHints = []) {
     const candidateTitle = candidate.trackName || candidate.name || "";
     const candidateArtist = candidate.artistName || "";
     const candidateAlbum = candidate.albumName || "";
-    const wantedTitle = normalizeSearchText(inferred.title);
     const wantedArtist = normalizeSearchText(inferred.artist);
     const foundTitle = normalizeSearchText(candidateTitle);
     const foundArtist = normalizeSearchText(candidateArtist);
     const foundAlbum = normalizeSearchText(candidateAlbum);
+    const titleMatchLevel = getTitleMatchLevel(candidateTitle, inferred, hints, foundArtist, metadataHints);
+    const metadataMatchLevel = getMetadataMatchLevel(candidate, inferred, metadataHints);
+    const requiresMetadataMatch = hasRequiredMetadataHints(inferred, metadataHints);
     let score = 0;
 
-    if (foundTitle === wantedTitle) score += 6;
-    else if (foundTitle.includes(wantedTitle) || wantedTitle.includes(foundTitle)) score += 3;
+    if (titleMatchLevel >= 3) score += 8;
+    else if (titleMatchLevel >= 2) score += 5;
+    else if (titleMatchLevel >= 1) score += 3;
+    else score -= 8;
+
+    if (metadataMatchLevel >= 3) score += 8;
+    else if (metadataMatchLevel >= 2) score += 6;
+    else if (metadataMatchLevel >= 1) score += 3;
+    else if (requiresMetadataMatch) score -= 30;
 
     if (wantedArtist) {
       if (foundArtist === wantedArtist) score += 5;
-      else if (foundArtist.includes(wantedArtist) || wantedArtist.includes(foundArtist)) score += 2;
+      else if (foundArtist && (foundArtist.includes(wantedArtist) || wantedArtist.includes(foundArtist))) score += 2;
     }
 
     hints.forEach((hint) => {
@@ -1682,23 +2549,233 @@
 
     if (candidate.syncedLyrics) score += 2;
     if (candidate.plainLyrics) score += 1;
+    if (isSimplifiedLyricsCandidate(candidate)) score += 3;
+    score += Math.max(0, Number(candidate.sourcePriority) || 0);
     if (candidate.instrumental) score -= 5;
 
     return score;
   }
 
+  function isSimplifiedLyricsCandidate(candidate) {
+    return candidate?.script === "zh-Hans" || candidate?.simplified === true;
+  }
+
+  function getMetadataMatchLevel(candidate, inferred, metadataHints = []) {
+    const requiredKeys = getRequiredMetadataKeys(inferred, metadataHints);
+    if (!requiredKeys.length) return 0;
+
+    const foundKeys = uniqueSearchKeys([
+      candidate.artistName || "",
+      candidate.albumName || "",
+    ]);
+    let bestLevel = 0;
+    foundKeys.forEach((foundKey) => {
+      requiredKeys.forEach((requiredKey) => {
+        if (!foundKey || !requiredKey) return;
+        if (foundKey === requiredKey) {
+          bestLevel = Math.max(bestLevel, 3);
+        } else if (isContainedMetadataMatch(foundKey, requiredKey)) {
+          bestLevel = Math.max(bestLevel, 2);
+        } else if (isCloseMetadataMatch(foundKey, requiredKey)) {
+          bestLevel = Math.max(bestLevel, 1);
+        }
+      });
+    });
+    return bestLevel;
+  }
+
+  function hasRequiredMetadataHints(inferred, metadataHints = []) {
+    return getRequiredMetadataKeys(inferred, metadataHints).length > 0;
+  }
+
+  function getRequiredMetadataKeys(inferred, metadataHints = []) {
+    return uniqueSearchKeys([
+      inferred.artist,
+      ...metadataHints,
+    ]).filter((key) => compactSearchText(key).length >= 2);
+  }
+
+  function isUsableLyricsCandidate(candidate, inferred, hints = [], metadataHints = []) {
+    return (
+      getCandidateLyrics(candidate) &&
+      !candidate.instrumental &&
+      isReliableLyricsMatch(candidate, inferred, hints, metadataHints)
+    );
+  }
+
+  function isReliableLyricsMatch(candidate, inferred, hints = [], metadataHints = []) {
+    const candidateTitle = candidate.trackName || candidate.name || "";
+    const candidateArtist = candidate.artistName || "";
+    const foundArtist = normalizeSearchText(candidateArtist);
+    const titleMatchLevel = getTitleMatchLevel(candidateTitle, inferred, hints, foundArtist, metadataHints);
+    const metadataMatchLevel = getMetadataMatchLevel(candidate, inferred, metadataHints);
+    if (hasRequiredMetadataHints(inferred, metadataHints) && metadataMatchLevel <= 0) {
+      return false;
+    }
+    if (titleMatchLevel >= 2) return true;
+    if (titleMatchLevel >= 1) return metadataMatchLevel > 0 || !hasRequiredMetadataHints(inferred, metadataHints);
+    return false;
+  }
+
+  function getTitleMatchLevel(candidateTitle, inferred, hints = [], foundArtist = "", metadataHints = []) {
+    const foundTitles = getCandidateTitleKeys(candidateTitle);
+    const wantedTitles = getWantedTitleKeys(inferred, hints, foundArtist, metadataHints);
+    if (!foundTitles.length || !wantedTitles.length) return 0;
+
+    let bestLevel = 0;
+    foundTitles.forEach((foundTitle) => {
+      wantedTitles.forEach((wantedTitle) => {
+        if (!foundTitle || !wantedTitle) return;
+        bestLevel = Math.max(bestLevel, getTitleTextMatchLevel(foundTitle, wantedTitle));
+      });
+    });
+    return bestLevel;
+  }
+
+  function getCandidateTitleKeys(candidateTitle) {
+    const titleWithoutBrackets = stripBracketedText(candidateTitle);
+    return uniqueSearchKeys([
+      candidateTitle,
+      cleanTrackName(candidateTitle),
+      titleWithoutBrackets,
+      cleanTrackName(titleWithoutBrackets),
+    ]);
+  }
+
+  function stripBracketedText(value) {
+    return String(value || "")
+      .replace(/\[[^\]]*]/g, " ")
+      .replace(/【[^】]*】/g, " ")
+      .replace(/\([^)]*\)/g, " ")
+      .replace(/（[^）]*）/g, " ")
+      .replace(/「[^」]*」/g, " ")
+      .replace(/『[^』]*』/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function getWantedTitleKeys(inferred, hints = [], foundArtist = "", metadataHints = []) {
+    const wantedArtist = normalizeSearchText(inferred.artist);
+    const metadataKeys = new Set(getRequiredMetadataKeys(inferred, metadataHints));
+    const titles = [normalizeSearchText(inferred.title)];
+
+    hints.forEach((hint) => {
+      const key = normalizeSearchText(hint);
+      if (!key || key === wantedArtist || metadataKeys.has(key) || foundArtist.includes(key)) return;
+      if (!isLikelyTitleHint(hint, inferred)) return;
+      titles.push(key);
+    });
+
+    return uniqueSearchKeys(titles);
+  }
+
+  function uniqueSearchKeys(values) {
+    const result = [];
+    const seen = new Set();
+    values.forEach((value) => {
+      const key = normalizeSearchText(value);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      result.push(key);
+    });
+    return result;
+  }
+
+  function convertCjkText(value, map) {
+    return Array.from(String(value || ""), (character) => map.get(character) || character).join("");
+  }
+
+  function getTitleTextMatchLevel(foundTitle, wantedTitle) {
+    if (!foundTitle || !wantedTitle) return 0;
+    if (foundTitle === wantedTitle) return 3;
+    if (isContainedTitleMatch(foundTitle, wantedTitle)) return 2;
+    if (isCloseTitleMatch(foundTitle, wantedTitle)) return 1;
+    return 0;
+  }
+
+  function isContainedTitleMatch(foundTitle, wantedTitle) {
+    const found = compactSearchText(foundTitle);
+    const wanted = compactSearchText(wantedTitle);
+    const shorter = Math.min(found.length, wanted.length);
+    const longer = Math.max(found.length, wanted.length);
+    if (shorter < 2 || shorter / longer < 0.75) return false;
+    return found.includes(wanted) || wanted.includes(found);
+  }
+
+  function isContainedMetadataMatch(foundValue, wantedValue) {
+    const found = compactSearchText(foundValue);
+    const wanted = compactSearchText(wantedValue);
+    if (Math.min(found.length, wanted.length) < 2) return false;
+    return found.includes(wanted) || wanted.includes(found);
+  }
+
+  function isCloseMetadataMatch(foundValue, wantedValue) {
+    const found = compactSearchText(foundValue);
+    const wanted = compactSearchText(wantedValue);
+    const longest = Math.max(found.length, wanted.length);
+    if (longest < 4) return false;
+    return levenshteinDistance(found, wanted) / longest <= 0.18;
+  }
+
+  function isCloseTitleMatch(foundTitle, wantedTitle) {
+    const found = compactSearchText(foundTitle);
+    const wanted = compactSearchText(wantedTitle);
+    const longest = Math.max(found.length, wanted.length);
+    if (longest < 4) return false;
+
+    const distance = levenshteinDistance(found, wanted);
+    if (longest <= 5) return distance <= 1;
+    return distance / longest <= 0.2;
+  }
+
+  function compactSearchText(value) {
+    return normalizeSearchText(value).replace(/\s+/g, "");
+  }
+
+  function levenshteinDistance(a, b) {
+    if (a === b) return 0;
+    if (!a) return b.length;
+    if (!b) return a.length;
+
+    let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+    for (let i = 0; i < a.length; i += 1) {
+      const current = [i + 1];
+      for (let j = 0; j < b.length; j += 1) {
+        const cost = a[i] === b[j] ? 0 : 1;
+        current[j + 1] = Math.min(
+          current[j] + 1,
+          previous[j + 1] + 1,
+          previous[j] + cost,
+        );
+      }
+      previous = current;
+    }
+    return previous[b.length];
+  }
+
   function describeLyricsMatch(candidate) {
     if (!candidate) return "";
+    const source = normalizeHintText(candidate.sourceName || "");
     const artist = normalizeHintText(candidate.artistName || "");
     const title = normalizeHintText(candidate.trackName || candidate.name || "");
-    if (artist && title) return `${artist} - ${title}`;
-    return artist || title;
+    const track = artist && title ? `${artist} - ${title}` : artist || title;
+    if (source && track) return `${source} · ${track}`;
+    return source || track;
   }
 
   function getLyricSearchHints(item) {
     return uniqueWords([
       state.globalLyricHint,
       state.trackLyricHints[getTrackHintKey(item)],
+    ]);
+  }
+
+  function getLyricMetadataHints(item, inferred) {
+    const trackHint = state.trackLyricHints[getTrackHintKey(item)];
+    return uniqueWords([
+      inferred.artist,
+      state.globalLyricHint,
+      trackHint && !isLikelyTitleHint(trackHint, inferred) ? trackHint : "",
     ]);
   }
 
@@ -1741,7 +2818,7 @@
   }
 
   function normalizeSearchText(text) {
-    return String(text || "")
+    return convertCjkText(String(text || ""), TRADITIONAL_TO_SIMPLIFIED)
       .normalize("NFKD")
       .toLowerCase()
       .replace(/[\u0300-\u036f]/g, "")
@@ -1899,6 +2976,12 @@
     els.videoPlayer.classList.remove("active");
     els.trackTitle.textContent = "未播放";
     els.trackPath.textContent = "";
+    const label = els.emptyPlayer.querySelector("span");
+    if (label) {
+      label.textContent = state.contentMode === "audiobook"
+        ? "请选择一个章节"
+        : "请选择一个媒体文件";
+    }
     updateLyricHintInputs(null);
   }
 
@@ -1927,11 +3010,12 @@
     els.playPauseButton.disabled = !hasPlayableTarget;
     els.nextButton.disabled = !hasItems;
     updateLyricDownloadButton();
+    updateAudiobookControls();
     updatePlaybackControls();
   }
 
   function updateLyricDownloadButton() {
-    const isAudio = state.activeItem?.type === "audio";
+    const isAudio = state.activeItem?.type === "audio" && !state.activeItem?.isAudiobook;
     const disabled = !isAudio || state.lyricLoading;
     const label = state.lyricLoading ? "下载中" : "重新下载";
     const labelNode = els.reloadLyricsButton.querySelector("span");
@@ -1947,12 +3031,38 @@
     );
   }
 
+  function updateAudiobookControls() {
+    const isChapter = Boolean(state.activeItem?.isAudiobook);
+    els.regenerateChapterButton.disabled = !isChapter || state.synthesisLoading;
+    els.ttsEngineSelect.disabled = state.synthesisLoading;
+    els.ttsVoiceSelect.disabled = state.synthesisLoading;
+    els.ttsRateSelect.disabled = state.synthesisLoading;
+    els.regenerateChapterButton.textContent = state.synthesisLoading
+      ? "生成中..."
+      : "重新生成";
+  }
+
   function updateDurationInList(item) {
     const node = els.mediaList.querySelector(`[data-duration-for="${CSS.escape(item.id)}"]`);
     if (node) node.textContent = formatDuration(item.duration);
   }
 
   function updateLibrarySummary() {
+    if (state.contentMode === "audiobook") {
+      if (!state.mediaItems.length) {
+        els.librarySummary.textContent = state.audiobookBooks.length
+          ? "请从书架选择一本书"
+          : "尚未导入有声书";
+        return;
+      }
+      const totalCharacters = state.mediaItems.reduce(
+        (sum, item) => sum + (Number(item.characterCount) || 0),
+        0,
+      );
+      els.librarySummary.textContent =
+        `${state.rootName} · ${state.mediaItems.length} 章 · ${Math.round(totalCharacters / 1000)} 千字`;
+      return;
+    }
     const audioCount = state.mediaItems.filter((item) => item.type === "audio").length;
     const videoCount = state.mediaItems.filter((item) => item.type === "video").length;
     if (!state.mediaItems.length) {
@@ -1967,6 +3077,13 @@
   }
 
   function getMediaIcon(type) {
+    if (type === "audiobook") {
+      return `
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H11v17H6.5A2.5 2.5 0 0 0 4 22z"></path>
+          <path d="M20 5.5A2.5 2.5 0 0 0 17.5 3H13v17h4.5A2.5 2.5 0 0 1 20 22z"></path>
+        </svg>`;
+    }
     if (type === "video") {
       return `
         <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -2178,6 +3295,16 @@
     });
   }
 
+  async function deleteDirectoryRecord(id) {
+    if (!state.db) return;
+
+    await new Promise((resolve, reject) => {
+      const request = getStore("readwrite").delete(id);
+      request.onsuccess = () => resolve();
+      request.onerror = () => reject(request.error);
+    });
+  }
+
   async function renderRecentDirectories() {
     const localRecords = state.db ? await getAllDirectoryRecords() : [];
     const records = localRecords.sort(
@@ -2232,6 +3359,69 @@
     );
   }
 
+  async function removeServerRecentDirectory(id) {
+    const record = state.serverDirectories.find((entry) => entry.id === id);
+    if (!record) return;
+    if (!state.serverCanManage || !record.canManage) {
+      setPermissionStatus("当前设备没有移除电脑目录的权限");
+      return;
+    }
+    if (!window.confirm(`从最近目录移除“${record.name}”？不会删除电脑上的文件。`)) {
+      return;
+    }
+
+    try {
+      const response = await fetch(`/api/server-directories/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        headers: { Accept: "application/json" },
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(payload.error || "移除目录失败");
+      }
+
+      state.serverDirectories = state.serverDirectories.filter((entry) => entry.id !== id);
+      await removeLinkedLocalDirectoryRecords(record);
+      await renderRecentDirectories();
+      setPermissionStatus(`已从最近目录移除“${record.name}”，电脑上的文件未删除`);
+    } catch (error) {
+      console.error(error);
+      setPermissionStatus(error.message || "移除目录失败");
+    }
+  }
+
+  async function removeLocalRecentDirectory(id) {
+    if (!state.db) {
+      setPermissionStatus("当前浏览器没有可移除的本机目录记录");
+      return;
+    }
+
+    const record = await getDirectoryRecord(id);
+    if (!record) return;
+    if (!window.confirm(`从最近目录移除“${record.name}”？不会删除磁盘上的文件。`)) {
+      return;
+    }
+
+    await deleteDirectoryRecord(id);
+    await renderRecentDirectories();
+    setPermissionStatus(`已从最近目录移除“${record.name}”，磁盘上的文件未删除`);
+  }
+
+  async function removeLinkedLocalDirectoryRecords(serverDirectory) {
+    if (!state.db) return;
+
+    const records = await getAllDirectoryRecords();
+    await Promise.all(
+      records
+        .filter(
+          (record) =>
+            record.serverDirectoryId === serverDirectory.id ||
+            (serverDirectory.path && record.serverPath === serverDirectory.path),
+        )
+        .map((record) => deleteDirectoryRecord(record.id)),
+    );
+  }
+
   function createServerRecentItem(record) {
     const wrapper = document.createElement("div");
     wrapper.className = "recent-item server";
@@ -2264,6 +3454,9 @@
     button.append(name, meta);
     wrapper.append(button);
 
+    const actions = document.createElement("div");
+    actions.className = "recent-actions";
+
     const label = document.createElement("label");
     label.className = "share-toggle";
     label.title = record.canManage ? "允许手机访问" : "共享状态";
@@ -2278,7 +3471,8 @@
     text.textContent = "共享";
 
     label.append(checkbox, text);
-    wrapper.append(label);
+    actions.append(label, createRecentRemoveButton("server", record));
+    wrapper.append(actions);
     return wrapper;
   }
 
@@ -2314,6 +3508,9 @@
     button.append(name, meta);
 
     const linkedDirectory = findLinkedServerDirectory(record);
+    const actions = document.createElement("div");
+    actions.className = "recent-actions";
+
     const label = document.createElement("label");
     label.className = "share-toggle";
     label.title = !state.serverModeAvailable || !state.serverCanManage
@@ -2332,8 +3529,36 @@
     text.textContent = "共享";
 
     label.append(checkbox, text);
-    wrapper.append(button, label);
+    actions.append(label, createRecentRemoveButton("local", record));
+    wrapper.append(button, actions);
     return wrapper;
+  }
+
+  function createRecentRemoveButton(kind, record) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "icon-button recent-remove-button";
+    button.title = kind === "audiobook" ? "从书架移除" : "从最近目录移除";
+    button.setAttribute(
+      "aria-label",
+      `${button.title} ${record.name || record.title || ""}`,
+    );
+    if (kind === "audiobook") {
+      button.dataset.removeAudiobookId = record.id;
+    } else {
+      button.dataset[kind === "server" ? "removeServerRecentId" : "removeLocalRecentId"] = record.id;
+    }
+    button.disabled = kind === "server" && (!state.serverCanManage || !record.canManage);
+    button.innerHTML = `
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M3 6h18" />
+        <path d="M8 6V4h8v2" />
+        <path d="M19 6l-1 14H6L5 6" />
+        <path d="M10 11v5" />
+        <path d="M14 11v5" />
+      </svg>
+    `;
+    return button;
   }
 
   function formatDate(timestamp) {

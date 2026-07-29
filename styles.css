@@ -50,6 +50,11 @@ button {
   display: none !important;
 }
 
+body:not(.audiobook-mode) .audiobook-only,
+body.audiobook-mode .media-only {
+  display: none !important;
+}
+
 #fallbackFileInput {
   position: absolute;
   width: 1px;
@@ -167,6 +172,19 @@ svg {
   align-items: center;
 }
 
+.audiobook-library-form {
+  display: grid;
+  gap: 8px;
+}
+
+.audiobook-library-form .server-path-field {
+  grid-template-columns: 64px minmax(0, 1fr);
+}
+
+.audiobook-library-form .primary-action {
+  min-height: 40px;
+}
+
 .server-path-field {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -277,6 +295,11 @@ svg {
   background: var(--panel-strong);
 }
 
+.recent-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .recent-name,
 .recent-date,
 .media-name,
@@ -329,6 +352,27 @@ svg {
   color: var(--muted);
   font-size: 0.75rem;
   white-space: nowrap;
+}
+
+.recent-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.icon-button.recent-remove-button {
+  width: 30px;
+  height: 30px;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+}
+
+.icon-button.recent-remove-button:hover {
+  color: var(--danger);
+  background: rgba(239, 107, 115, 0.1);
+  border-color: rgba(239, 107, 115, 0.32);
 }
 
 .share-toggle input {
@@ -390,6 +434,10 @@ svg {
   position: sticky;
   top: 0;
   z-index: 5;
+}
+
+.content-mode-switch {
+  flex: 0 0 auto;
 }
 
 .search-box {
@@ -532,6 +580,11 @@ svg {
   background: rgba(240, 179, 95, 0.12);
 }
 
+.media-icon.audiobook {
+  color: #82b7ff;
+  background: rgba(92, 153, 239, 0.12);
+}
+
 .media-name {
   display: block;
   font-weight: 650;
@@ -562,6 +615,10 @@ svg {
   display: grid;
   grid-template-rows: minmax(0, 1fr) minmax(190px, 32vh);
   background: var(--bg);
+}
+
+body.audiobook-mode .player-panel {
+  grid-template-rows: minmax(260px, 1fr) minmax(260px, 42vh);
 }
 
 .now-playing {
@@ -662,9 +719,176 @@ svg {
 
 .timeline {
   display: grid;
-  grid-template-columns: 46px minmax(0, 1fr) 46px;
+  grid-template-columns: 46px minmax(0, 1fr) 46px auto;
   align-items: center;
   gap: 10px;
+}
+
+.sleep-timer {
+  position: relative;
+  z-index: 4;
+}
+
+.sleep-timer summary {
+  list-style: none;
+}
+
+.sleep-timer summary::-webkit-details-marker {
+  display: none;
+}
+
+.sleep-timer-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 38px;
+  height: 38px;
+  padding: 0 9px;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background 160ms ease,
+    color 160ms ease,
+    border-color 160ms ease;
+}
+
+.sleep-timer-trigger:hover,
+.sleep-timer[open] .sleep-timer-trigger {
+  color: var(--text);
+  background: var(--panel-strong);
+  border-color: var(--border);
+}
+
+.sleep-timer-trigger.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(66, 198, 165, 0.5);
+}
+
+.sleep-timer-trigger svg {
+  flex: 0 0 auto;
+}
+
+.sleep-timer-label {
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.sleep-timer-label:empty {
+  display: none;
+}
+
+.sleep-timer-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  display: grid;
+  gap: 10px;
+  width: min(240px, calc(100vw - 28px));
+  padding: 14px;
+  color: var(--text);
+  background: #202630;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.46);
+}
+
+.sleep-timer:not([open]) .sleep-timer-menu {
+  display: none;
+}
+
+.sleep-timer-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sleep-timer-heading strong {
+  font-size: 0.9rem;
+}
+
+.sleep-timer-heading span {
+  color: var(--accent);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.sleep-timer-presets {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+}
+
+.sleep-timer-menu button,
+.sleep-timer-custom input {
+  min-height: 34px;
+  border-radius: 7px;
+}
+
+.sleep-timer-menu button {
+  color: var(--text);
+  background: #171b22;
+  border: 1px solid var(--border-soft);
+  cursor: pointer;
+}
+
+.sleep-timer-menu button:hover {
+  background: #292f3a;
+  border-color: var(--border);
+}
+
+.sleep-timer-menu button:disabled {
+  color: #667080;
+  cursor: default;
+  background: #191d24;
+}
+
+.sleep-timer-custom {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+}
+
+.sleep-timer-custom label {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.sleep-timer-custom input {
+  width: 100%;
+  min-width: 0;
+  padding: 0 8px;
+  color: var(--text);
+  background: #171b22;
+  border: 1px solid var(--border-soft);
+  outline: none;
+}
+
+.sleep-timer-custom input:focus {
+  border-color: var(--accent);
+}
+
+.sleep-timer-custom button {
+  padding: 0 10px;
+}
+
+.sleep-timer-after-current,
+.sleep-timer-cancel {
+  width: 100%;
+  padding: 0 10px;
+}
+
+.sleep-timer-after-current {
+  color: var(--accent) !important;
 }
 
 .transport-row {
@@ -784,6 +1008,14 @@ svg {
   margin-bottom: 10px;
 }
 
+.audiobook-tools {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(140px, 1fr) minmax(110px, 0.7fr) auto;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
 .hint-field {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -811,6 +1043,19 @@ svg {
   background: transparent;
   border: 0;
   outline: 0;
+}
+
+.hint-field select {
+  width: 100%;
+  min-width: 0;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  outline: 0;
+}
+
+.hint-field select:disabled {
+  opacity: 0.55;
 }
 
 .hint-field input::placeholder {
@@ -876,6 +1121,15 @@ svg {
 .lyric-line.current {
   color: var(--text);
   font-weight: 800;
+}
+
+.novel-paragraph {
+  margin: 0 0 1em;
+  color: #d8dbe2;
+  font-family: ui-serif, "Songti SC", "STSong", serif;
+  font-size: clamp(1rem, 1.2vw, 1.12rem);
+  line-height: 1.9;
+  text-indent: 2em;
 }
 
 .muted-line {
@@ -967,7 +1221,7 @@ svg {
   }
 
   .timeline {
-    grid-template-columns: 42px minmax(0, 1fr) 42px;
+    grid-template-columns: 42px minmax(0, 1fr) 42px auto;
   }
 
   .transport-row {
@@ -984,6 +1238,10 @@ svg {
   }
 
   .lyrics-tools {
+    grid-template-columns: 1fr;
+  }
+
+  .audiobook-tools {
     grid-template-columns: 1fr;
   }
 
