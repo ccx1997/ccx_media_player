@@ -19,8 +19,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from queue import Queue
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
@@ -934,19 +936,41 @@ def tts_capabilities() -> dict:
         "engines": engines,
         "defaultEngine": default_engine,
         "defaultVoice": default_voice,
-        "defaultRate": 0.9 if edge_available else 1.0,
+        "defaultRate": 1.0,
     }
 
 
+def truncate_utf8(value: str, max_bytes: int) -> str:
+    while len(value.encode("utf-8")) > max_bytes:
+        value = value[:-1]
+    return value.rstrip(" ._-")
+
+
+def audiobook_cache_source_stem(chapter: dict) -> str:
+    source_path = PurePosixPath(str(chapter.get("path") or chapter.get("title") or "chapter"))
+    source_without_extension = source_path.with_suffix("").as_posix()
+    source_stem = source_without_extension.replace("/", "__").replace("\x00", "")
+    return truncate_utf8(source_stem, 150) or "chapter"
+
+
+def audiobook_cache_voice_name(voice: str) -> str:
+    short_name = re.sub(r"^[a-z]{2}-[A-Z]{2}-", "", voice)
+    short_name = re.sub(r"Neural$", "", short_name)
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", short_name).strip("-") or "voice"
+
+
 def audiobook_cache_path(book_id: str, chapter: dict, engine: str, voice: str, rate: float) -> Path:
-    cache_key = hashlib.sha256(
-        f"{chapter['contentHash']}|{engine}|{voice}|{rate:.2f}".encode("utf-8")
-    ).hexdigest()[:20]
     if engine == "edge":
         extension = ".mp3"
     else:
         extension = ".m4a" if shutil.which("ffmpeg") else ".wav"
-    return AUDIOBOOK_CACHE_DIR / book_id / f"{chapter['id']}-{cache_key}{extension}"
+    source_stem = audiobook_cache_source_stem(chapter)
+    voice_name = audiobook_cache_voice_name(voice)
+    variant = f"{engine}-{voice_name}-{rate:.2f}x"
+    filename = (
+        f"{source_stem}__{variant}__{chapter['contentHash']}-{chapter['id']}{extension}"
+    )
+    return AUDIOBOOK_CACHE_DIR / book_id / filename
 
 
 def synthesize_audiobook_chapter(
@@ -1089,6 +1113,169 @@ def readable_tts_error(error: RuntimeError) -> str:
     if message:
         return f"语音合成失败：{message[:180]}"
     return "语音合成失败，请稍后重试"
+
+
+class TtsSynthesisQueue:
+    """Runs TTS work serially without tying up an HTTP request."""
+
+    def __init__(self) -> None:
+        self._pending: Queue[str] = Queue()
+        self._lock = threading.RLock()
+        self._jobs: dict[str, dict] = {}
+        self._active_by_target: dict[str, str] = {}
+        self._worker: threading.Thread | None = None
+
+    def enqueue(
+        self,
+        book_id: str,
+        chapter: dict,
+        engine: str,
+        voice: str,
+        rate: float,
+        force: bool = False,
+    ) -> dict:
+        target = audiobook_cache_path(book_id, chapter, engine, voice, rate)
+        target_key = target.as_posix()
+        with self._lock:
+            if target.is_file() and target.stat().st_size > 0 and not force:
+                return {
+                    "status": "ready",
+                    "cached": True,
+                    "filename": target.name,
+                    "queuePosition": 0,
+                }
+
+            existing_id = self._active_by_target.get(target_key)
+            if existing_id:
+                return self._public_job(self._jobs[existing_id])
+
+            job_id = uuid.uuid4().hex
+            job = {
+                "id": job_id,
+                "bookId": book_id,
+                "chapterId": chapter["id"],
+                "chapter": chapter,
+                "engine": engine,
+                "voice": voice,
+                "rate": rate,
+                "force": force,
+                "target": target,
+                "status": "queued",
+                "cached": False,
+                "error": "",
+                "createdAt": time.time(),
+            }
+            self._jobs[job_id] = job
+            self._active_by_target[target_key] = job_id
+            self._pending.put(job_id)
+            self._ensure_worker()
+            return self._public_job(job)
+
+    def get(self, job_id: str, book_id: str, chapter_id: str) -> dict | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job or job["bookId"] != book_id or job["chapterId"] != chapter_id:
+                return None
+            return self._public_job(job)
+
+    def _ensure_worker(self) -> None:
+        if self._worker and self._worker.is_alive():
+            return
+        self._worker = threading.Thread(
+            target=self._run,
+            name="player-tts-queue",
+            daemon=True,
+        )
+        self._worker.start()
+
+    def _run(self) -> None:
+        while True:
+            job_id = self._pending.get()
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if not job:
+                    self._pending.task_done()
+                    continue
+                job["status"] = "running"
+                job["startedAt"] = time.time()
+            try:
+                target = synthesize_audiobook_chapter(
+                    job["bookId"],
+                    job["chapter"],
+                    job["engine"],
+                    job["voice"],
+                    job["rate"],
+                    force=job["force"],
+                )
+            except ValueError as error:
+                self._finish_job(job, "failed", error=str(error))
+            except RuntimeError as error:
+                self._finish_job(job, "failed", error=readable_tts_error(error))
+            except Exception as error:  # noqa: BLE001 - keep background failures visible.
+                print(f"TTS queue error: {error}", file=sys.stderr)
+                self._finish_job(job, "failed", error="语音合成失败，请稍后重试")
+            else:
+                self._finish_job(job, "ready", filename=target.name)
+            finally:
+                self._pending.task_done()
+
+    def _finish_job(
+        self,
+        job: dict,
+        status: str,
+        filename: str = "",
+        error: str = "",
+    ) -> None:
+        with self._lock:
+            job["status"] = status
+            job["filename"] = filename
+            job["error"] = error
+            job["finishedAt"] = time.time()
+            self._active_by_target.pop(job["target"].as_posix(), None)
+            self._trim_finished_jobs()
+
+    def _trim_finished_jobs(self) -> None:
+        finished = sorted(
+            (
+                job
+                for job in self._jobs.values()
+                if job["status"] in {"ready", "failed"}
+            ),
+            key=lambda job: job.get("finishedAt", 0),
+        )
+        for job in finished[:-200]:
+            self._jobs.pop(job["id"], None)
+
+    def _public_job(self, job: dict) -> dict:
+        position = 0
+        if job["status"] == "queued":
+            running_count = sum(
+                1 for item in self._jobs.values() if item["status"] == "running"
+            )
+            queued = sorted(
+                (
+                    item
+                    for item in self._jobs.values()
+                    if item["status"] == "queued"
+                ),
+                key=lambda item: item["createdAt"],
+            )
+            queued_position = next(
+                (index for index, item in enumerate(queued, start=1) if item["id"] == job["id"]),
+                1,
+            )
+            position = running_count + queued_position
+        return {
+            "jobId": job["id"],
+            "status": job["status"],
+            "cached": bool(job.get("cached")),
+            "filename": job.get("filename", ""),
+            "error": job.get("error", ""),
+            "queuePosition": position,
+        }
+
+
+tts_synthesis_queue = TtsSynthesisQueue()
 
 
 def normalize_lyric_text(value: object) -> str:
@@ -1614,7 +1801,8 @@ class MediaRequestHandler(SimpleHTTPRequestHandler):
                         self.handle_audiobook_chapter(method, book_id, chapter_id)
                         return
                     if action == "synthesize":
-                        self.handle_audiobook_synthesis(method, book_id, chapter_id)
+                        job_id = query.get("job", [""])[0]
+                        self.handle_audiobook_synthesis(method, book_id, chapter_id, job_id)
                         return
                     if action == "audio" and method in {"GET", "HEAD"}:
                         filename = query.get("file", [""])[0]
@@ -2019,11 +2207,26 @@ class MediaRequestHandler(SimpleHTTPRequestHandler):
         payload["text"] = chapter["_text"]
         self.send_json(HTTPStatus.OK, {"chapter": payload})
 
-    def handle_audiobook_synthesis(self, method: str, book_id: str, chapter_id: str) -> None:
-        if method != "POST":
+    def handle_audiobook_synthesis(
+        self,
+        method: str,
+        book_id: str,
+        chapter_id: str,
+        job_id: str = "",
+    ) -> None:
+        if method not in {"GET", "POST"}:
             self.send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "方法不支持"})
             return
         _record, chapter, _root = self.get_audiobook_chapter(book_id, chapter_id)
+        if method == "GET":
+            if not job_id:
+                raise ValueError("缺少语音合成任务编号")
+            job = tts_synthesis_queue.get(job_id, book_id, chapter_id)
+            if job is None:
+                raise FileNotFoundError("语音合成任务不存在或服务已重启")
+            self.send_synthesis_job(HTTPStatus.OK, book_id, chapter_id, job)
+            return
+
         payload = self.read_json()
         capabilities = tts_capabilities()
         engine = str(payload.get("engine") or capabilities.get("defaultEngine") or "")
@@ -2038,35 +2241,35 @@ class MediaRequestHandler(SimpleHTTPRequestHandler):
             )
         except (TypeError, ValueError):
             raise ValueError("朗读速度无效")
-        try:
-            target = synthesize_audiobook_chapter(
-                book_id,
-                chapter,
-                engine,
-                voice,
-                rate,
-                force=bool(payload.get("force", False)),
-            )
-        except RuntimeError as error:
-            self.send_json(
-                HTTPStatus.BAD_GATEWAY,
-                {"error": readable_tts_error(error)},
-            )
-            return
-        filename = target.name
-        audio_url = (
-            f"/api/audiobooks/{book_id}/chapters/{chapter_id}/audio?"
-            f"{urlencode({'file': filename})}"
+        job = tts_synthesis_queue.enqueue(
+            book_id,
+            chapter,
+            engine,
+            voice,
+            rate,
+            force=bool(payload.get("force", False)),
         )
+        status = HTTPStatus.OK if job["status"] == "ready" else HTTPStatus.ACCEPTED
+        job.update({"engine": engine, "voice": voice, "rate": rate})
+        self.send_synthesis_job(status, book_id, chapter_id, job)
+
+    def send_synthesis_job(
+        self,
+        status: int,
+        book_id: str,
+        chapter_id: str,
+        job: dict,
+    ) -> None:
+        payload = dict(job)
+        filename = str(payload.pop("filename", "") or "")
+        if filename and payload.get("status") == "ready":
+            payload["audioUrl"] = (
+                f"/api/audiobooks/{book_id}/chapters/{chapter_id}/audio?"
+                f"{urlencode({'file': filename})}"
+            )
         self.send_json(
-            HTTPStatus.OK,
-            {
-                "audioUrl": audio_url,
-                "cached": True,
-                "engine": engine,
-                "voice": voice,
-                "rate": rate,
-            },
+            status,
+            payload,
         )
 
     def handle_audiobook_audio(
@@ -2080,8 +2283,8 @@ class MediaRequestHandler(SimpleHTTPRequestHandler):
         if not filename or Path(filename).name != filename:
             raise ValueError("音频缓存路径无效")
         path = AUDIOBOOK_CACHE_DIR / book_id / filename
-        expected_prefix = f"{chapter_id}-"
-        if not filename.startswith(expected_prefix) or path.suffix.lower() not in {".mp3", ".m4a", ".wav"}:
+        expected_suffix = f"-{chapter_id}{path.suffix}"
+        if not filename.endswith(expected_suffix) or path.suffix.lower() not in {".mp3", ".m4a", ".wav"}:
             raise PermissionError("音频缓存路径无效")
         if not path.is_file():
             raise FileNotFoundError("章节音频尚未生成")

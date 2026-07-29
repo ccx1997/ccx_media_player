@@ -13,7 +13,7 @@
   const TTS_VOICE_KEY = "local-media-player-tts-voice";
   const TTS_RATE_KEY = "local-media-player-tts-rate";
   const TTS_DEFAULT_VERSION_KEY = "local-media-player-tts-default-version";
-  const TTS_DEFAULT_VERSION = "edge-xiaoxiao-090";
+  const TTS_DEFAULT_VERSION = "edge-xiaoxiao-100";
   const LOCAL_SHARE_SAMPLE_LIMIT = 24;
   const LYRIC_SEARCH_TIMEOUT_MS = 12000;
   const LYRIC_SEARCH_BATCH_SIZE = 2;
@@ -163,8 +163,6 @@
     audiobookProgress: {},
     contentMode: "media",
     activeAudiobook: null,
-    synthesisRequestId: 0,
-    synthesisLoading: false,
     ttsCapabilities: null,
     lastProgressSave: 0,
     lyricsHandles: new Map(),
@@ -264,10 +262,6 @@
     els.mediaList.addEventListener("click", (event) => {
       const button = event.target.closest("[data-media-id]");
       if (!button) return;
-      if (state.synthesisLoading) {
-        setPermissionStatus("当前章节语音仍在生成，请稍候");
-        return;
-      }
       const item = state.mediaItems.find((entry) => entry.id === button.dataset.mediaId);
       if (item) playItem(item, { autoplay: true });
     });
@@ -385,7 +379,11 @@
     els.seekSlider.addEventListener("pointerup", commitSeek);
     els.reloadLyricsButton.addEventListener("click", redownloadActiveLyrics);
     els.mediaFrame.addEventListener("click", (event) => {
-      if (!state.activeItem || event.target.closest("button,input")) return;
+      // Playback updates replace the button SVG; composedPath keeps the original control chain.
+      const clickedControl = event.composedPath().some(
+        (node) => node instanceof Element && node.matches("button,input"),
+      );
+      if (!state.activeItem || clickedControl) return;
       togglePlayPause();
     });
 
@@ -1537,9 +1535,19 @@
             `${item.audiobookBookId}:${item.audiobookChapterId}`
           ]
         : null;
-      duration.textContent = progress?.time > 3
-        ? `续 ${formatClock(progress.time)}`
-        : formatDuration(item.duration);
+      if (item.synthesisStatus === "queued") {
+        duration.textContent = item.synthesisQueuePosition > 0
+          ? `排队 ${item.synthesisQueuePosition}`
+          : "排队中";
+      } else if (item.synthesisStatus === "running") {
+        duration.textContent = "合成中";
+      } else if (item.synthesisStatus === "failed") {
+        duration.textContent = "可重试";
+      } else {
+        duration.textContent = progress?.time > 3
+          ? `续 ${formatClock(progress.time)}`
+          : formatDuration(item.duration);
+      }
 
       button.append(icon, text, duration);
       fragment.append(button);
@@ -1564,7 +1572,12 @@
           showPlayerFor("audio");
           setPlaybackButtons();
           await loadAudiobookChapterText(item);
-          await synthesizeAudiobookItem(item, { force: options.forceSynthesis });
+          const ready = await synthesizeAudiobookItem(item, {
+            autoplay: options.autoplay !== false,
+            force: options.forceSynthesis,
+            signature,
+          });
+          if (!ready || state.activeItem?.id !== item.id) return;
         }
       }
 
@@ -1611,25 +1624,29 @@
     } catch (error) {
       console.error(error);
       setPermissionStatus(error.message || (item.isAudiobook ? "章节朗读失败" : "媒体加载失败"));
-    } finally {
-      state.synthesisLoading = false;
-      updateAudiobookControls();
     }
   }
 
   async function synthesizeAudiobookItem(item, options = {}) {
-    if (!item.isAudiobook) return;
-    const requestId = state.synthesisRequestId + 1;
-    state.synthesisRequestId = requestId;
-    state.synthesisLoading = true;
-    updateAudiobookControls();
+    if (!item.isAudiobook) return false;
+    const signature = options.signature || getTtsSignature();
+    if (
+      !options.force
+      && item.pendingTtsSignature === signature
+      && ["queued", "running"].includes(item.synthesisStatus)
+    ) {
+      item.synthesisAutoplay = item.synthesisAutoplay || options.autoplay;
+      showAudiobookQueueStatus(item);
+      return false;
+    }
+
     const settings = getTtsSettings();
     if (!settings.engine || !settings.voice) {
       throw new Error("没有可用的中文 TTS 语音");
     }
-    setPermissionStatus(
-      options.force ? "正在重新生成章节语音..." : "首次播放，正在生成章节语音...",
-    );
+    if (state.activeItem?.id === item.id) {
+      setPermissionStatus(options.force ? "正在加入重新生成队列..." : "正在加入语音合成队列...");
+    }
     const response = await fetch(
       `/api/audiobooks/${encodeURIComponent(item.audiobookBookId)}/chapters/${encodeURIComponent(item.audiobookChapterId)}/synthesize`,
       {
@@ -1640,12 +1657,116 @@
     );
     const payload = await readApiPayload(response);
     if (!response.ok) throw new Error(payload.error || "章节语音生成失败");
-    if (state.synthesisRequestId !== requestId) {
-      throw new Error("已取消上一章节的语音生成");
+    item.pendingTtsSignature = signature;
+    item.synthesisAutoplay = Boolean(options.autoplay);
+    applyAudiobookSynthesisStatus(item, payload);
+    if (payload.status === "ready") {
+      item.mediaUrl = payload.audioUrl;
+      item.ttsSignature = signature;
+      item.pendingTtsSignature = "";
+      item.synthesisStatus = "ready";
+      renderMediaList();
+      if (state.activeItem?.id === item.id) {
+        setPermissionStatus(payload.cached ? "章节语音已从缓存载入" : "章节语音已生成");
+      }
+      return true;
     }
-    item.mediaUrl = payload.audioUrl;
-    item.ttsSignature = getTtsSignature();
-    setPermissionStatus(payload.cached ? "章节语音已就绪并缓存" : "章节语音已生成");
+
+    showAudiobookQueueStatus(item);
+    monitorAudiobookSynthesis(item, payload.jobId, signature);
+    return false;
+  }
+
+  function applyAudiobookSynthesisStatus(item, payload) {
+    item.synthesisJobId = payload.jobId || item.synthesisJobId || "";
+    item.synthesisStatus = payload.status || "queued";
+    item.synthesisQueuePosition = Number(payload.queuePosition) || 0;
+    item.synthesisError = payload.error || "";
+    renderMediaList();
+    updateAudiobookControls();
+  }
+
+  function showAudiobookQueueStatus(item) {
+    if (state.activeItem?.id !== item.id) return;
+    if (item.synthesisStatus === "running") {
+      setPermissionStatus("正在后台合成当前章节；可以继续选择其他章节");
+      return;
+    }
+    const position = Number(item.synthesisQueuePosition) || 0;
+    setPermissionStatus(
+      position > 0
+        ? `已加入语音合成队列（前方 ${Math.max(position - 1, 0)} 章）；可以继续选择其他章节`
+        : "已加入语音合成队列；可以继续选择其他章节",
+    );
+  }
+
+  async function monitorAudiobookSynthesis(item, jobId, signature) {
+    if (!jobId) return;
+    const monitorVersion = (item.synthesisMonitorVersion || 0) + 1;
+    item.synthesisMonitorVersion = monitorVersion;
+    while (
+      item.synthesisMonitorVersion === monitorVersion
+      && item.synthesisJobId === jobId
+    ) {
+      await waitFor(1200);
+      let response;
+      let payload;
+      try {
+        const jobQuery = new URLSearchParams({ job: jobId });
+        response = await fetch(
+          `/api/audiobooks/${encodeURIComponent(item.audiobookBookId)}/chapters/${encodeURIComponent(item.audiobookChapterId)}/synthesize?${jobQuery}`,
+          { headers: { Accept: "application/json" } },
+        );
+        payload = await readApiPayload(response);
+      } catch (error) {
+        console.warn("语音合成状态读取失败", error);
+        continue;
+      }
+      if (item.synthesisMonitorVersion !== monitorVersion) return;
+      if (!response.ok) {
+        item.synthesisStatus = "failed";
+        item.synthesisError = payload.error || "语音合成任务状态读取失败";
+        item.pendingTtsSignature = "";
+        renderMediaList();
+        updateAudiobookControls();
+        if (state.activeItem?.id === item.id) {
+          setPermissionStatus(item.synthesisError);
+        }
+        return;
+      }
+
+      applyAudiobookSynthesisStatus(item, payload);
+      if (payload.status === "ready") {
+        item.mediaUrl = payload.audioUrl;
+        item.ttsSignature = signature;
+        item.pendingTtsSignature = "";
+        item.synthesisJobId = "";
+        renderMediaList();
+        if (
+          state.activeItem?.id === item.id
+          && getTtsSignature() === signature
+        ) {
+          setPermissionStatus("章节语音已生成，正在载入...");
+          await playItem(item, { autoplay: item.synthesisAutoplay !== false });
+        }
+        return;
+      }
+      if (payload.status === "failed") {
+        item.pendingTtsSignature = "";
+        item.synthesisJobId = "";
+        if (state.activeItem?.id === item.id) {
+          setPermissionStatus(payload.error || "章节语音生成失败");
+        }
+        return;
+      }
+      showAudiobookQueueStatus(item);
+    }
+  }
+
+  function waitFor(milliseconds) {
+    return new Promise((resolve) => {
+      window.setTimeout(resolve, milliseconds);
+    });
   }
 
   async function loadAudiobookChapterText(item) {
@@ -3033,13 +3154,17 @@
 
   function updateAudiobookControls() {
     const isChapter = Boolean(state.activeItem?.isAudiobook);
-    els.regenerateChapterButton.disabled = !isChapter || state.synthesisLoading;
-    els.ttsEngineSelect.disabled = state.synthesisLoading;
-    els.ttsVoiceSelect.disabled = state.synthesisLoading;
-    els.ttsRateSelect.disabled = state.synthesisLoading;
-    els.regenerateChapterButton.textContent = state.synthesisLoading
-      ? "生成中..."
-      : "重新生成";
+    const synthesisStatus = state.activeItem?.synthesisStatus;
+    const isSynthesizing = ["queued", "running"].includes(synthesisStatus);
+    els.regenerateChapterButton.disabled = !isChapter || isSynthesizing;
+    els.ttsEngineSelect.disabled = false;
+    els.ttsVoiceSelect.disabled = false;
+    els.ttsRateSelect.disabled = false;
+    els.regenerateChapterButton.textContent = synthesisStatus === "queued"
+      ? "队列中..."
+      : synthesisStatus === "running"
+        ? "合成中..."
+        : "重新生成";
   }
 
   function updateDurationInList(item) {
